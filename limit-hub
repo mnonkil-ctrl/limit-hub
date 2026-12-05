@@ -410,7 +410,7 @@ local function attackTarget(target)
     if not target or not target.Parent then
         return
     end
-    local species = string.lower(getSpecies())
+    local species = string.lower(tostring(getSpecies()))
     if species == "mouse" or species == "bird" or species == "rat" then
         local nibble = getRemote("Nibble")
         if nibble then
@@ -526,7 +526,7 @@ end
 local function getLocalServerReach(targetInst)
     local char = LocalPlayer.Character
     local targetScale = targetInst and getNpcScale(targetInst) or 1
-    local species = string.lower(getSpecies())
+    local species = string.lower(tostring(getSpecies()))
     local extra = State.reachEnabled and State.extraReach or 0
 
     if species == "mouse" or species == "bird" or species == "rat" then
@@ -1300,9 +1300,18 @@ STATE.connect(UserInputService.InputBegan, function(input)
     if UserInputService:GetFocusedTextBox() then
         return
     end
+    local targetEnabled = nil
     for _, gui in ipairs(lunaGuis) do
         if gui and gui.Parent then
-            gui.Enabled = not gui.Enabled
+            targetEnabled = not gui.Enabled
+            break
+        end
+    end
+    if targetEnabled ~= nil then
+        for _, gui in ipairs(lunaGuis) do
+            if gui and gui.Parent then
+                gui.Enabled = targetEnabled
+            end
         end
     end
 end)
@@ -1338,7 +1347,7 @@ local function parseTraitFallback(cardId)
             return {
                 statId = info.Stat and info.Stat.Id or "",
                 name = info.Name or tostring(cardId),
-                rarityRank = info.Rarity and info.Rarity.Rank or 1,
+                rarityRank = tonumber(info.Rarity and info.Rarity.Rank) or 1,
                 rarityName = info.Rarity and info.Rarity.Name or "COMMON",
                 hasCatch = catch ~= nil and catch ~= false,
             }
@@ -1720,7 +1729,7 @@ local function pickQuestTarget(originPos, quest)
             local questSpecies = string.lower(qk)
             local mi, mp = findNearestInFolder("Mice", originPos, function(inst)
                 if not isValidPrey(inst) then return false end
-                local sp = string.lower(inst:GetAttribute("Species") or "")
+                local sp = string.lower(tostring(inst:GetAttribute("Species") or ""))
                 return sp == questSpecies or string.find(string.lower(inst.Name), questSpecies, 1, true) ~= nil
             end)
             if mi and mp then return mi, mp, "NPC" end
@@ -1865,7 +1874,7 @@ task.spawn(function()
                                 root.CFrame = CFrame.new(targetPos + Vector3.new(0, strikeY, 0))
                                 attackTarget(targetInst)
                                 RunService.Heartbeat:Wait()
-                                if root and root.Parent then
+                                if not destroyed and root and root.Parent then
                                     local refreshedPos = getModelPos(targetInst) or targetPos
                                     root.AssemblyLinearVelocity = Vector3.zero
                                     root.CFrame = CFrame.new(refreshedPos + Vector3.new(0, safeY, 0))
