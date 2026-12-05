@@ -12,6 +12,7 @@
 --   * Evolve cooldown, non-blocking Playtime claim, Pounce only on Humanoid
 --   * Noclip table cleanup, anti-NPC scan throttle, remote caching
 --   * Loops survive transient errors, single cleanup path
+--   * Auto Eat after kill: follows corpses, triggers prompts/remotes, E fallback
 
 getgenv().ConfirmLuna = true
 
@@ -137,6 +138,7 @@ local State = {
     autoOrb = false,
     autoBreakable = false,
     autoPrey = false,
+    autoEat = true,
     autoQuest = false,
     questSlotMode = "Tracked (Auto Fallback)",
     farmMode = "Glide",
@@ -500,6 +502,224 @@ local function findNearestInFolder(folderName, originPos, validator, allowSpecia
     return bestInst, bestPos, bestDist
 end
 
+-- Forward declaration: findNearestCorpse is defined before the full isCorpse
+-- body, so it needs the local binding to be in scope.
+local isCorpse
+
+-- Corpses / meat drops can live in several possible folders depending on the
+-- game build. Keep this list conservative and cheap to scan.
+local CORPSE_FOLDER_NAMES = {"Mice", "Corpses", "DeadMice", "Dead", "Food", "Meat", "Drops"}
+
+local function corpseMatchesSpecies(inst, speciesFilter)
+    if not speciesFilter or speciesFilter == "" then
+        return true
+    end
+    local wanted = string.lower(tostring(speciesFilter))
+    local instSpecies = string.lower(tostring(inst:GetAttribute("Species") or ""))
+    if instSpecies ~= "" then
+        return instSpecies == wanted
+    end
+    return string.find(string.lower(inst.Name), wanted, 1, true) ~= nil
+end
+
+local function findNearestCorpse(originPos, maxDist, ignore, speciesFilter)
+    local now = os.clock()
+    local bestInst, bestPos, bestDist = nil, nil, maxDist or math.huge
+    local bestOwn, bestOwnPos, bestOwnDist = nil, nil, nil
+
+    local function consider(inst)
+        if not isCorpse(inst) then
+            return
+        end
+        if speciesFilter and not corpseMatchesSpecies(inst, speciesFilter) then
+            return
+        end
+        -- Never run to a dead player character as "food".
+        if inst:IsA("Model") and Players:GetPlayerFromCharacter(inst) then
+            return
+        end
+        if ignore and ignore[inst] and ignore[inst] > now then
+            return
+        end
+        local pos = getModelPos(inst)
+        if not pos then
+            return
+        end
+        local d = (pos - originPos).Magnitude
+        if inst:GetAttribute("LastHitBy") == LocalPlayer.UserId and d <= 300 then
+            if not bestOwnDist or d < bestOwnDist then
+                bestOwn, bestOwnPos, bestOwnDist = inst, pos, d
+            end
+        end
+        if d < bestDist then
+            bestInst = inst
+            bestPos = pos
+            bestDist = d
+        end
+    end
+
+    for _, folderName in ipairs(CORPSE_FOLDER_NAMES) do
+        local folder = workspace:FindFirstChild(folderName)
+        if folder then
+            for _, child in ipairs(folder:GetChildren()) do
+                consider(child)
+            end
+        end
+    end
+
+    -- Some builds parent the meat drop directly to workspace.
+    if not bestInst then
+        for _, child in ipairs(workspace:GetChildren()) do
+            consider(child)
+        end
+    end
+
+    -- Prefer the bot's own kill so quest credit is not lost to another player's
+    -- older corpse, but don't cross the map for a stale one.
+    if bestOwn then
+        return bestOwn, bestOwnPos, bestOwnDist
+    end
+    return bestInst, bestPos, bestDist
+end
+
+local eatAttempts = setmetatable({}, { __mode = "k" })
+local eatRemoteCache = nil
+
+local function getEatRemotes()
+    if eatRemoteCache and #eatRemoteCache > 0 then
+        return eatRemoteCache
+    end
+    eatRemoteCache = {}
+    local seen = {}
+
+    local function add(inst)
+        if not inst or seen[inst] then
+            return
+        end
+        local ok, isRemote = pcall(function()
+            return inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction")
+        end)
+        if ok and isRemote then
+            seen[inst] = true
+            table.insert(eatRemoteCache, inst)
+        end
+    end
+
+    for _, child in ipairs(GameRemotes:GetChildren()) do
+        local lower = string.lower(child.Name)
+        local looksLikeEat = lower == "eat"
+            or lower == "meat"
+            or lower:match("^eat") ~= nil
+            or lower:find("preyeat", 1, true) ~= nil
+            or lower:find("eatcorpse", 1, true) ~= nil
+            or lower:find("consume", 1, true) ~= nil
+            or lower:find("devour", 1, true) ~= nil
+            or lower:find("feast", 1, true) ~= nil
+            or lower:find("swallow", 1, true) ~= nil
+        if looksLikeEat then
+            add(child)
+        end
+    end
+
+    -- Config modules often name the exact remote (e.g. EatRemote = "Eat").
+    for _, cfg in ipairs({ SnakeConfig, RatConfig }) do
+        if type(cfg) == "table" then
+            for key, value in pairs(cfg) do
+                local lowerKey = type(key) == "string" and string.lower(key) or ""
+                if lowerKey:find("eat", 1, true)
+                    or lowerKey:find("consume", 1, true)
+                    or lowerKey:find("devour", 1, true)
+                    or lowerKey:find("food", 1, true)
+                then
+                    if type(value) == "string" then
+                        add(GameRemotes:FindFirstChild(value))
+                    elseif type(value) == "userdata" then
+                        add(value)
+                    end
+                end
+            end
+        end
+    end
+
+    return eatRemoteCache
+end
+
+-- Best-effort eat interaction. The exact game build may use any of these:
+--   * automatic consumption on touch (movement alone is enough)
+--   * a second bite/nibble on the corpse
+--   * a ProximityPrompt / ClickDetector
+--   * an Eat/Consume remote
+local function tryEatCorpse(corpse)
+    if not corpse or not corpse.Parent then
+        return
+    end
+
+    -- 1) Hit the corpse again. In this game a dead prey keeps a small food
+    --    health bar; repeated bites/nibbles deplete it and the server consumes
+    --    the corpse when the bar reaches zero.
+    pcall(attackTarget, corpse)
+
+    -- 2) Trigger prompts / click detectors attached to the corpse.
+    local attempts = eatAttempts[corpse]
+    if not attempts then
+        attempts = {}
+        eatAttempts[corpse] = attempts
+    end
+
+    local usedInteraction = false
+    for _, desc in ipairs(corpse:GetDescendants()) do
+        if desc:IsA("ProximityPrompt") and desc.Enabled then
+            local key = "prompt:" .. tostring(desc)
+            if not attempts[key] then
+                attempts[key] = true
+                usedInteraction = true
+                local fired = false
+                if fireproximityprompt then
+                    fired = pcall(fireproximityprompt, desc)
+                end
+                if not fired then
+                    pcall(function()
+                        desc:InputHoldBegin()
+                    end)
+                    task.delay(math.max(0.05, tonumber(desc.HoldDuration) or 0.05), function()
+                        pcall(function()
+                            desc:InputHoldEnd()
+                        end)
+                    end)
+                end
+            end
+        elseif desc:IsA("ClickDetector") then
+            local key = "click:" .. tostring(desc)
+            if not attempts[key] then
+                attempts[key] = true
+                if fireclickdetector then
+                    local ok = pcall(fireclickdetector, desc)
+                    if ok then
+                        usedInteraction = true
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3) Try any clearly eat-related remote in GameRemotes.
+    for _, remote in ipairs(getEatRemotes()) do
+        local key = "remote:" .. tostring(remote)
+        if not attempts[key] then
+            attempts[key] = true
+            usedInteraction = true
+            if remote:IsA("RemoteEvent") then
+                pcall(function() remote:FireServer(corpse) end)
+                pcall(function() remote:FireServer() end)
+            elseif remote:IsA("RemoteFunction") then
+                pcall(function() remote:InvokeServer(corpse) end)
+                pcall(function() remote:InvokeServer() end)
+            end
+        end
+    end
+
+end
+
 local function isValidBreakable(inst)
     return (tonumber(inst:GetAttribute("Health")) or 0) > 0 and not isOwnedByUsOrTeam(inst)
 end
@@ -510,6 +730,65 @@ local function isValidPrey(inst)
     end
     local hum = inst:FindFirstChildOfClass("Humanoid")
     return hum ~= nil and hum.Health > 0 and not isOwnedByUsOrTeam(inst)
+end
+
+-- A corpse (or dropped meat) that can be eaten. This intentionally does NOT
+-- require a live Humanoid, because many games remove it after death.
+function isCorpse(inst)
+    if not inst or not inst.Parent or isOnlyForOther(inst) then
+        return false
+    end
+
+    if inst:GetAttribute("Dead") == true then
+        -- This game leaves the corpse model in place while it still has food
+        -- health. Once Edible is cleared the corpse is empty, so don't keep
+        -- attacking it forever.
+        if inst:GetAttribute("Edible") == false then
+            return false
+        end
+        return true
+    end
+    if inst:GetAttribute("Edible") == true or inst:GetAttribute("Food") == true then
+        return true
+    end
+
+    local hum = inst:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health <= 0 then
+        return true
+    end
+    local healthAttr = inst:GetAttribute("Health")
+    if healthAttr ~= nil and tonumber(healthAttr) and tonumber(healthAttr) <= 0 then
+        return true
+    end
+
+    local lowerName = string.lower(inst.Name)
+    local parentName = string.lower(inst.Parent.Name)
+    if lowerName:find("meat", 1, true)
+        or lowerName:find("carcass", 1, true)
+        or lowerName:find("corpse", 1, true)
+    then
+        return true
+    end
+
+    -- Entire corpse/food folders are safe to treat as edible.
+    if parentName == "corpses" or parentName == "deadmice" or parentName == "meat" or parentName == "food" then
+        return true
+    end
+
+    -- Some games keep the dead prey model but delete its Humanoid.
+    if not hum and parentName == "mice" then
+        if lowerName:find("mouse", 1, true)
+            or lowerName:find("mice", 1, true)
+            or lowerName:find("frog", 1, true)
+            or lowerName:find("lizard", 1, true)
+            or lowerName:find("rat", 1, true)
+            or lowerName:find("prey", 1, true)
+        then
+            return true
+        end
+    end
+
+    return false
 end
 
 local function getNpcScale(inst)
@@ -607,6 +886,8 @@ local function parseQuestText(text)
     elseif lower:find("rat") then
         return "Prey", "Rat"
     elseif lower:find("animal") then
+        return "Prey", nil
+    elseif lower:find("prey") or lower:match("^eat") or lower:find("consume") then
         return "Prey", nil
     elseif lower:find("earn") and lower:find("xp") then
         return "XP", nil
@@ -787,7 +1068,7 @@ end
 -- Build Luna UI
 local Window = Luna:CreateWindow({
     Name = "Be a Snake [NEW]",
-    Subtitle = "limit Hub | Fixed | Ctrl = Toggle UI",
+    Subtitle = "Limit Hub | Fixed | Ctrl = Toggle UI",
     LoadingEnabled = false,
     KeySystem = false,
 })
@@ -863,6 +1144,16 @@ Tabs.Farm:CreateToggle({
     Description = "Hunts NPC creatures in workspace.Mice",
     CurrentValue = false,
     Callback = function(v) State.autoPrey = v end,
+})
+Tabs.Farm:CreateToggle({
+    Name = "Auto Eat After Kill",
+    Description = "Walks onto killed prey and triggers eat prompts/remotes",
+    CurrentValue = true,
+    Callback = function(v) State.autoEat = v end,
+})
+local eatStatusLabel = Tabs.Farm:CreateLabel({
+    Text = "Eat status: idle",
+    Style = 1,
 })
 Tabs.Farm:CreateDropdown({
     Name = "Farm Movement Mode",
@@ -1280,6 +1571,111 @@ Tabs.Misc:CreateToggle({
     Description = "Prevents idle kick after 20 minutes",
     CurrentValue = true,
     Callback = function(v) State.antiAfk = v end,
+})
+Tabs.Misc:CreateButton({
+    Name = "Print Eat Diagnostics",
+    Description = "Prints GameRemotes + nearby corpses/prompts to console (F9)",
+    Callback = function()
+        print("===== BE A SNAKE HUB / EAT DIAGNOSTICS =====")
+        print("[GameRemotes]")
+        for _, child in ipairs(GameRemotes:GetChildren()) do
+            print(string.format("  %s (%s)", child.Name, child.ClassName))
+        end
+        print("[Eat-like remotes detected]")
+        for _, child in ipairs(getEatRemotes()) do
+            print(string.format("  %s (%s)", child.Name, child.ClassName))
+        end
+        print("[Config eat/attack-related keys]")
+        for _, entry in ipairs({ { "SnakeConfig", SnakeConfig }, { "RatConfig", RatConfig } }) do
+            local cfgName, cfg = entry[1], entry[2]
+            if type(cfg) == "table" then
+                print("  " .. cfgName .. ":")
+                for k, v in pairs(cfg) do
+                    local lowerKey = type(k) == "string" and string.lower(k) or ""
+                    if lowerKey:find("eat", 1, true)
+                        or lowerKey:find("food", 1, true)
+                        or lowerKey:find("consume", 1, true)
+                        or lowerKey:find("devour", 1, true)
+                        or lowerKey:find("bite", 1, true)
+                        or lowerKey:find("nibble", 1, true)
+                        or lowerKey:find("reach", 1, true)
+                    then
+                        if type(v) ~= "table" and type(v) ~= "function" then
+                            print(string.format("    %s = %s", tostring(k), tostring(v)))
+                        end
+                    end
+                end
+            end
+        end
+        print("[Workspace food/corpse-like children]")
+        for _, child in ipairs(workspace:GetChildren()) do
+            local lower = string.lower(child.Name)
+            if lower:find("mice", 1, true)
+                or lower:find("meat", 1, true)
+                or lower:find("food", 1, true)
+                or lower:find("corpse", 1, true)
+                or lower:find("dead", 1, true)
+                or lower:find("drop", 1, true)
+            then
+                print(string.format("  %s (%s) [%d children]", child.Name, child.ClassName, #(child:GetChildren())))
+            end
+        end
+        local _, root = getCharParts()
+        local myPos = root and root.Position or Vector3.zero
+        for _, folderName in ipairs(CORPSE_FOLDER_NAMES) do
+            local folder = workspace:FindFirstChild(folderName)
+            if folder then
+                print("[Folder] " .. folderName)
+                for _, child in ipairs(folder:GetChildren()) do
+                    local pos = getModelPos(child)
+                    if pos and (pos - myPos).Magnitude <= 100 then
+                        local hum = child:FindFirstChildOfClass("Humanoid")
+                        local attrs = {}
+                        for k, v in pairs(child:GetAttributes()) do
+                            table.insert(attrs, tostring(k) .. "=" .. tostring(v))
+                        end
+                        print(string.format(
+                            "  %s (%s) dist=%.0f hp=%s dead=%s edible=%s food=%s nameCorpse=%s",
+                            child.Name,
+                            child.ClassName,
+                            (pos - myPos).Magnitude,
+                            tostring(hum and hum.Health),
+                            tostring(child:GetAttribute("Dead")),
+                            tostring(child:GetAttribute("Edible")),
+                            tostring(child:GetAttribute("Food")),
+                            tostring(isCorpse(child))
+                        ))
+                        if #attrs > 0 then
+                            print("    attrs: " .. table.concat(attrs, ", "))
+                        end
+                        for _, desc in ipairs(child:GetDescendants()) do
+                            if desc:IsA("ProximityPrompt") then
+                                print(string.format(
+                                    "    PROMPT action=%q object=%q enabled=%s key=%s hold=%.2f",
+                                    desc.ActionText,
+                                    desc.ObjectText,
+                                    tostring(desc.Enabled),
+                                    tostring(desc.KeyboardKeyCode),
+                                    tonumber(desc.HoldDuration) or 0
+                                ))
+                            elseif desc:IsA("ClickDetector") then
+                                print("    CLICKDETECTOR " .. desc.Name)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        print("===== END DIAGNOSTICS =====")
+        pcall(function()
+            Luna:Notification({
+                Title = "Diagnostics Printed",
+                Content = "Open the console (F9) and copy the output.",
+                Icon = "info",
+                ImageSource = "Material",
+            })
+        end)
+    end,
 })
 Tabs.Misc:CreateButton({
     Name = "Unload Script",
@@ -1759,6 +2155,17 @@ task.spawn(function()
     local lastFarmAttack = 0
     local lastStatusUpdate = 0
     local safeAnchorY = nil
+    local pendingCorpse = nil
+    local pendingCorpseUntil = 0
+    local pendingCorpseHp = nil
+    local corpseIgnoreUntil = {}
+    local lastCorpseScan = 0
+    local lastEatTry = 0
+
+    getgenv().BAS_EatDebug = {
+        getPending = function() return pendingCorpse end,
+        getPendingHp = function() return pendingCorpseHp end,
+    }
 
     local function step()
         local now = os.clock()
@@ -1778,6 +2185,20 @@ task.spawn(function()
             else
                 pcall(function() questStatusLabel:Set("Target Quest: None / All Done") end)
             end
+
+            pcall(function()
+                if not State.autoEat then
+                    eatStatusLabel:Set("Eat status: OFF")
+                elseif pendingCorpse and pendingCorpse.Parent then
+                    local corpseHum = pendingCorpse:FindFirstChildOfClass("Humanoid")
+                    local hpText = corpseHum and string.format("%.0f HP", corpseHum.Health) or "corpse"
+                    eatStatusLabel:Set("Eat status: EATING " .. pendingCorpse.Name .. " (" .. hpText .. ")")
+                elseif State.autoPrey or (State.autoQuest and activeQuest and activeQuest.qType == "Prey") then
+                    eatStatusLabel:Set("Eat status: looking for prey/corpse")
+                else
+                    eatStatusLabel:Set("Eat status: idle (no prey mode)")
+                end
+            end)
 
             if not State.safeMode then
                 pcall(function() safeStatusLabel:Set("Safe Mode: Off") end)
@@ -1821,8 +2242,92 @@ task.spawn(function()
                 safeAnchorY = nil
             end
 
-            -- 2. Auto Quest / Auto Farm
-            if not retreating and (State.autoQuest or State.autoOrb or State.autoBreakable or State.autoPrey) then
+            -- 2. Auto Eat: after a kill, walk onto the corpse and keep
+            --    biting/nibbling until its food Health reaches 0. The server
+            --    consumes the corpse when that bar is depleted, which is what
+            --    advances "Eat N ..." quests.
+            local eating = false
+            if not retreating and State.autoEat
+                and (State.autoPrey or (State.autoQuest and activeQuest and activeQuest.qType == "Prey")) then
+                for inst, untilT in pairs(corpseIgnoreUntil) do
+                    if not inst.Parent or untilT <= now then
+                        corpseIgnoreUntil[inst] = nil
+                    end
+                end
+
+                if pendingCorpse and (not isCorpse(pendingCorpse)
+                    or (corpseIgnoreUntil[pendingCorpse] and corpseIgnoreUntil[pendingCorpse] > now)) then
+                    pendingCorpse = nil
+                    pendingCorpseHp = nil
+                end
+
+                if not pendingCorpse and now - lastCorpseScan >= 0.3 then
+                    lastCorpseScan = now
+                    local questSpeciesFilter = nil
+                    if State.autoQuest and activeQuest and activeQuest.qType == "Prey" and activeQuest.qKey then
+                        questSpeciesFilter = activeQuest.qKey
+                    end
+                    pendingCorpse = findNearestCorpse(root.Position, 500, corpseIgnoreUntil, questSpeciesFilter)
+                    if pendingCorpse then
+                        local corpseHum = pendingCorpse:FindFirstChildOfClass("Humanoid")
+                        pendingCorpseHp = corpseHum and corpseHum.Health or nil
+                        -- A big corpse can have 100+ food HP. Keep eating it
+                        -- instead of abandoning it after a few bites.
+                        pendingCorpseUntil = now + 45
+                    end
+                end
+
+                if pendingCorpse then
+                    local corpsePos = getModelPos(pendingCorpse)
+                    if corpsePos then
+                        eating = true
+                        local eatSpot = corpsePos + Vector3.new(0, 1.2, 0)
+                        local eatDist = (eatSpot - root.Position).Magnitude
+                        if eatDist > 2.5 then
+                            stepMoveTowards(root, eatSpot, dt)
+                        else
+                            root.AssemblyLinearVelocity = Vector3.zero
+                            -- Face the corpse so bite/nibble direction checks
+                            -- (if the server has any) see it in front.
+                            root.CFrame = CFrame.lookAt(eatSpot, corpsePos)
+                        end
+
+                        local corpseHum = pendingCorpse:FindFirstChildOfClass("Humanoid")
+                        local corpseHp = corpseHum and corpseHum.Health or nil
+                        if corpseHp and pendingCorpseHp and corpseHp < pendingCorpseHp - 0.01 then
+                            pendingCorpseHp = corpseHp
+                            -- Still making progress: extend the deadline.
+                            pendingCorpseUntil = math.max(pendingCorpseUntil, now + 20)
+                        elseif corpseHp then
+                            pendingCorpseHp = corpseHp
+                        end
+                        if corpseHp and corpseHp <= 0 then
+                            -- Food bar empty. The server removes the corpse a
+                            -- moment later; give it time instead of switching away.
+                            pendingCorpseUntil = math.min(pendingCorpseUntil, now + 3)
+                        end
+
+                        local atkSpeed = tonumber(root.Parent and root.Parent:GetAttribute("AttackSpeed")) or 1.2
+                        local eatTryInterval = math.clamp(0.75 / math.max(atkSpeed, 0.5), 0.3, 1.2)
+                        if now - lastEatTry >= eatTryInterval then
+                            lastEatTry = now
+                            tryEatCorpse(pendingCorpse)
+                        end
+
+                        if now >= pendingCorpseUntil then
+                            corpseIgnoreUntil[pendingCorpse] = now + 5
+                            pendingCorpse = nil
+                            pendingCorpseHp = nil
+                        end
+                    else
+                        pendingCorpse = nil
+                        pendingCorpseHp = nil
+                    end
+                end
+            end
+
+            -- 3. Auto Quest / Auto Farm
+            if not retreating and not eating and (State.autoQuest or State.autoOrb or State.autoBreakable or State.autoPrey) then
                 local targetInst, targetPos, targetKind = nil, nil, nil
 
                 if State.autoQuest and activeQuest then
@@ -1881,6 +2386,18 @@ task.spawn(function()
                                 end
                             elseif distToTarget <= serverReach then
                                 attackTarget(targetInst)
+                            end
+
+                            -- If that hit killed the prey, remember the exact
+                            -- corpse. This works even when the corpse is farther
+                            -- than the normal corpse scan range.
+                            if State.autoEat and targetKind == "NPC" and targetInst.Parent
+                                and (targetInst:GetAttribute("Dead") == true
+                                    or targetInst:GetAttribute("Edible") == true) then
+                                local targetHum = targetInst:FindFirstChildOfClass("Humanoid")
+                                pendingCorpse = targetInst
+                                pendingCorpseHp = targetHum and targetHum.Health or nil
+                                pendingCorpseUntil = now + 45
                             end
                         end
                     else
@@ -1995,6 +2512,15 @@ end)
 getgenv().BAS_Unload = function()
     pcall(STATE.flush)
 end
+
+-- Small read/toggle surface used for troubleshooting without opening the UI.
+getgenv().BAS_Hub = {
+    State = State,
+    getTargetQuest = getTargetQuest,
+    findNearestCorpse = findNearestCorpse,
+    isCorpse = isCorpse,
+    tryEatCorpse = tryEatCorpse,
+}
 
 Luna:Notification({
     Title = "Be a Snake Hub Updated",
