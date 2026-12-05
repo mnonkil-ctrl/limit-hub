@@ -1,0 +1,1698 @@
+-- Be a Snake [NEW] Hub (Luna UI)
+getgenv().ConfirmLuna = true
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+local CollectionService = game:GetService("CollectionService")
+
+local LocalPlayer = Players.LocalPlayer
+local GameRemotes = ReplicatedStorage:WaitForChild("GameRemotes")
+
+local SnakeConfig = nil
+local RatConfig = nil
+local TraitDefs = nil
+pcall(function() SnakeConfig = require(ReplicatedStorage:WaitForChild("SnakeConfig", 5)) end)
+pcall(function() RatConfig = require(ReplicatedStorage:WaitForChild("RatConfig", 5)) end)
+pcall(function() TraitDefs = require(ReplicatedStorage:WaitForChild("TraitDefs", 5)) end)
+
+local origBiteReach = SnakeConfig and SnakeConfig.BiteReach
+local origNibbleReach = RatConfig and RatConfig.NibbleReach
+
+-- Snapshot existing Luna UI ScreenGuis before loading so we grab ours cleanly
+local function findLunaGuis()
+    local found = {}
+    for _, parent in ipairs({ gethui and gethui(), game:GetService("CoreGui"), LocalPlayer:FindFirstChild("PlayerGui") }) do
+        if parent then
+            for _, d in ipairs(parent:GetDescendants()) do
+                if d:IsA("ScreenGui") and d.Name == "Luna UI" then
+                    found[d] = true
+                end
+            end
+        end
+    end
+    return found
+end
+
+local existingLuna = findLunaGuis()
+local Luna = loadstring(game:HttpGet("https://raw.githubusercontent.com/Nebula-Softworks/Luna-Interface-Suite/master/source.lua", true))()
+
+local State = {
+    -- Farming
+    autoOrb = false,
+    autoBreakable = false,
+    autoPrey = false,
+    autoQuest = false,
+    questSlotMode = "Tracked (Auto Fallback)",
+    farmMode = "Glide",
+    farmSpeed = 95,
+
+    -- Safe Mode
+    safeMode = false,
+    safeEnemyDist = 100,
+    safeLowHpPct = 35,
+    npcSafeHover = true,
+    safeHoverHeight = 14,
+    antiNpcHit = true,
+    npcBlinkAttack = true,
+
+    -- Combat & Reach
+    killAura = false,
+    auraTargetPlayers = false,
+    auraRange = 28,
+    reachEnabled = false,
+    extraReach = 18,
+    autoPounce = false,
+    autoEvolve = false,
+    autoPlaytime = false,
+    autoRespawn = false,
+
+    -- Auto Trait Card Select
+    autoPickTrait = false,
+    traitMode = "Rarity > Stat Priority",
+    traitPrio1 = "XPGain",
+    traitPrio2 = "Damage",
+    traitPrio3 = "AttackSpeed",
+    traitPrio4 = "Speed",
+    avoidCatchTraits = true,
+
+    -- ESP
+    espPlayers = false,
+    espRainbow = false,
+    espBreakables = false,
+    espPrey = false,
+    espMaxDist = 800,
+
+    -- Movement
+    speedEnabled = false,
+    walkSpeed = 55,
+    infStamina = false,
+    flyEnabled = false,
+    flySpeed = 75,
+    noclipEnabled = false,
+    infJump = false,
+
+    -- Misc
+    ctrlToggleUI = true,
+    antiAfk = true,
+}
+
+local function cleanupLunaSliderLoops()
+    if not getconnections then return end
+    for _, conn in ipairs(getconnections(RunService.Stepped)) do
+        local fn = conn.Function
+        if fn and isexecutorclosure and isexecutorclosure(fn) then
+            local ok, info = pcall(debug.getinfo, fn)
+            if ok and info and info.currentline and info.currentline > 4000 then
+                pcall(function() conn:Disconnect() end)
+            end
+        end
+    end
+end
+
+local noclipSaved = {}
+local espCache = {}
+local destroyed = false
+local lastQuestData = nil
+local statusText = "Idle"
+
+-- Helpers
+local function getCharParts()
+    local char = LocalPlayer.Character
+    if not char or not char.Parent then
+        return nil, nil, nil
+    end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 then
+        return nil, nil, nil
+    end
+    return char, root, hum
+end
+
+local function getSpecies()
+    return LocalPlayer:GetAttribute("Species") or "Snake"
+end
+
+local function getModelPos(inst)
+    if not inst or not inst.Parent then
+        return nil
+    end
+    if inst:IsA("BasePart") then
+        return inst.Position
+    end
+    local hrp = inst:FindFirstChild("HumanoidRootPart")
+    if hrp and hrp:IsA("BasePart") then
+        return hrp.Position
+    end
+    if inst:IsA("Model") then
+        if inst.PrimaryPart then
+            return inst.PrimaryPart.Position
+        end
+        local part = inst:FindFirstChildWhichIsA("BasePart", true)
+        if part then
+            return part.Position
+        end
+    end
+    return nil
+end
+
+local function isTeammate(player)
+    if player == LocalPlayer then
+        return true
+    end
+    local myTeam = LocalPlayer:GetAttribute("TeamId")
+    if myTeam ~= nil and player:GetAttribute("TeamId") == myTeam then
+        return true
+    end
+    return false
+end
+
+local function isOwnedByUsOrTeam(model)
+    local ownerId = model:GetAttribute("OwnerId")
+    if not ownerId then
+        return false
+    end
+    if ownerId == LocalPlayer.UserId then
+        return true
+    end
+    local ownerPlayer = Players:GetPlayerByUserId(ownerId)
+    if ownerPlayer and isTeammate(ownerPlayer) then
+        return true
+    end
+    return false
+end
+
+local function isOnlyForOther(inst)
+    if CollectionService:HasTag(inst, "RainbowOrb") then
+        return true
+    end
+    local onlyFor = inst:GetAttribute("OnlyFor")
+    if onlyFor ~= nil and onlyFor ~= LocalPlayer.UserId then
+        return true
+    end
+    local tutFor = inst:GetAttribute("TutorialFor")
+    if tutFor ~= nil and tutFor ~= LocalPlayer.UserId then
+        return true
+    end
+    return false
+end
+
+local function getNearestEnemyPlayer(originPos, maxDist)
+    local now = workspace:GetServerTimeNow()
+    local bestPlr, bestPos, bestDist = nil, nil, maxDist or math.huge
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if not isTeammate(plr) and plr.Character then
+            local char = plr.Character
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            local pos = getModelPos(char)
+            if hum and hum.Health > 0 and pos and (char:GetAttribute("SafeUntil") or 0) <= now then
+                local d = (pos - originPos).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    bestPlr = plr
+                    bestPos = pos
+                end
+            end
+        end
+    end
+    return bestPlr, bestPos, bestDist
+end
+
+local function isPointSafeFromPlayers(pos)
+    if not State.safeMode then
+        return true
+    end
+    local _, _, dist = getNearestEnemyPlayer(pos, State.safeEnemyDist)
+    return dist >= State.safeEnemyDist
+end
+
+local function applyReachPatch()
+    if SnakeConfig and origBiteReach then
+        if State.reachEnabled then
+            SnakeConfig.BiteReach = function(size)
+                return origBiteReach(size) + State.extraReach
+            end
+        else
+            SnakeConfig.BiteReach = origBiteReach
+        end
+    end
+    if RatConfig and origNibbleReach then
+        if State.reachEnabled then
+            RatConfig.NibbleReach = origNibbleReach + State.extraReach
+        else
+            RatConfig.NibbleReach = origNibbleReach
+        end
+    end
+end
+
+local function getEffectiveAuraRange()
+    if State.reachEnabled then
+        return math.max(State.auraRange, 14 + State.extraReach)
+    end
+    return State.auraRange
+end
+
+local function attackTarget(target)
+    if not target or not target.Parent then
+        return
+    end
+    local species = getSpecies()
+    if species == "Mouse" or species == "Bird" then
+        local nibble = GameRemotes:FindFirstChild("Nibble")
+        if nibble then
+            nibble:FireServer(target)
+        end
+    else
+        local bite = GameRemotes:FindFirstChild("SnakeBite")
+        if bite then
+            bite:FireServer(target, false)
+        end
+    end
+end
+
+local function stepMoveTowards(root, destPos, dt)
+    if State.farmMode == "Teleport" then
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.CFrame = CFrame.new(destPos)
+        return true
+    end
+
+    local delta = destPos - root.Position
+    local dist = delta.Magnitude
+    root.AssemblyLinearVelocity = Vector3.zero
+    if dist <= math.max(2.5, State.farmSpeed * dt) then
+        root.CFrame = CFrame.new(destPos)
+        return true
+    end
+    local dir = delta.Unit
+    local stepPos = root.Position + dir * (State.farmSpeed * dt)
+    local flatDir = Vector3.new(dir.X, 0, dir.Z)
+    if flatDir.Magnitude > 0.05 then
+        root.CFrame = CFrame.lookAt(stepPos, stepPos + flatDir)
+    else
+        root.CFrame = CFrame.new(stepPos)
+    end
+    return false
+end
+
+local function findNearestInFolder(folderName, originPos, validator)
+    local folder = workspace:FindFirstChild(folderName)
+    if not folder then
+        return nil, nil, math.huge
+    end
+    local bestInst, bestPos, bestDist = nil, nil, math.huge
+    for _, child in ipairs(folder:GetChildren()) do
+        if not isOnlyForOther(child) and (not validator or validator(child)) then
+            local pos = getModelPos(child)
+            if pos and isPointSafeFromPlayers(pos) then
+                local d = (pos - originPos).Magnitude
+                if d < bestDist then
+                    bestInst = child
+                    bestPos = pos
+                    bestDist = d
+                end
+            end
+        end
+    end
+    return bestInst, bestPos, bestDist
+end
+
+local function isValidBreakable(inst)
+    return (inst:GetAttribute("Health") or 0) > 0 and not isOwnedByUsOrTeam(inst)
+end
+
+local function isValidPrey(inst)
+    if inst:GetAttribute("Dead") == true then
+        return false
+    end
+    local hum = inst:FindFirstChildOfClass("Humanoid")
+    return hum ~= nil and hum.Health > 0 and not isOwnedByUsOrTeam(inst)
+end
+
+local function getNpcScale(inst)
+    return inst:GetAttribute("NpcScale") or inst:GetAttribute("RatScale") or 1
+end
+
+local function getSafeHoverY(inst)
+    local scale = getNpcScale(inst)
+    return math.max(State.safeHoverHeight, 6 + 4.2 * scale)
+end
+
+local function getLocalServerReach(targetInst)
+    local char = LocalPlayer.Character
+    local targetScale = targetInst and getNpcScale(targetInst) or 1
+    local species = getSpecies()
+    if species == "Mouse" or species == "Bird" then
+        local ratScale = (char and char:GetAttribute("RatScale")) or 1
+        local base = origNibbleReach or 2.2
+        return 2 + base * ratScale + 1.3 * targetScale
+    else
+        local snakeSize = (char and char:GetAttribute("SnakeSize")) or 0.8
+        local base = origBiteReach and origBiteReach(snakeSize) or ((4.2 + 2.2) * snakeSize + 2.6)
+        return base + 1.3 * targetScale
+    end
+end
+
+local function findNearestAuraTarget(originPos, maxRange)
+    local bestInst, bestDist = nil, maxRange
+
+    local mice = workspace:FindFirstChild("Mice")
+    if mice then
+        for _, npc in ipairs(mice:GetChildren()) do
+            if not isOnlyForOther(npc) and isValidPrey(npc) then
+                local pos = getModelPos(npc)
+                if pos then
+                    local d = (pos - originPos).Magnitude
+                    if d < bestDist then
+                        bestDist = d
+                        bestInst = npc
+                    end
+                end
+            end
+        end
+    end
+
+    local breakables = workspace:FindFirstChild("Breakables")
+    if breakables then
+        for _, brk in ipairs(breakables:GetChildren()) do
+            if not isOnlyForOther(brk) and isValidBreakable(brk) then
+                local pos = getModelPos(brk)
+                if pos then
+                    local d = (pos - originPos).Magnitude
+                    if d < bestDist then
+                        bestDist = d
+                        bestInst = brk
+                    end
+                end
+            end
+        end
+    end
+
+    if State.auraTargetPlayers and not LocalPlayer:GetAttribute("InTutorial") then
+        local plr, _, pDist = getNearestEnemyPlayer(originPos, bestDist)
+        if plr and plr.Character then
+            bestDist = pDist
+            bestInst = plr.Character
+        end
+    end
+
+    return bestInst, bestDist
+end
+
+-- Quest Parsing (reads QuestHUD.Quests.Row1..Row3 + QuestUpdate cache)
+local function isGoldColor(c)
+    return c and c.R > 0.85 and c.G > 0.65 and c.B < 0.45
+end
+
+local function parseQuestText(text)
+    local lower = string.lower(text or "")
+    if lower:find("xp orb") then
+        return "Orb", nil
+    elseif lower:find("egg") or lower:find("clutch") then
+        return "Break", "Clutch"
+    elseif lower:find("nest") or lower:find("burrow") then
+        return "Break", "Burrow"
+    elseif lower:find("mice") or lower:find("mouse") then
+        return "Prey", "Mouse"
+    elseif lower:find("frog") then
+        return "Prey", "Frog"
+    elseif lower:find("lizard") then
+        return "Prey", "Lizard"
+    elseif lower:find("rat") then
+        return "Prey", "Rat"
+    elseif lower:find("animal") then
+        return "Prey", nil
+    elseif lower:find("earn") and lower:find("xp") then
+        return "XP", nil
+    elseif lower:find("reach level") then
+        return "XP", nil
+    elseif lower:find("player") or lower:find("defeat") then
+        return "PlayerKill", nil
+    elseif lower:find("stay alive") or lower:find("survive") then
+        return "Survive", nil
+    elseif lower:find("adult") then
+        return "XP", nil
+    end
+    return "XP", nil
+end
+
+local function readQuestRowsFromHUD()
+    local rows = {}
+    local pgui = LocalPlayer:FindFirstChild("PlayerGui")
+    local qh = pgui and pgui:FindFirstChild("QuestHUD")
+    local qFrame = qh and qh:FindFirstChild("Quests")
+    if not qFrame then
+        return rows
+    end
+
+    for idx = 1, 3 do
+        local row = qFrame:FindFirstChild("Row" .. idx)
+        if row and row.Visible then
+            local titleLbl = nil
+            local progressLbl = nil
+            local tracked = false
+
+            for _, child in ipairs(row:GetChildren()) do
+                if child:IsA("TextLabel") then
+                    local t = child.Text or ""
+                    if not t:match("^%+%$") and not t:match("^%+%d+%s*LV") and t ~= "" then
+                        titleLbl = child
+                        if isGoldColor(child.TextColor3) then
+                            tracked = true
+                        end
+                    end
+                elseif child:IsA("Frame") then
+                    local sub = child:FindFirstChildOfClass("TextLabel")
+                    if sub then
+                        progressLbl = sub
+                    end
+                    -- Check for active track dot / marker if visible
+                    if child.Name == "Track" or child.Name == "Marker" then
+                        if child.Visible then
+                            for _, sub2 in ipairs(child:GetChildren()) do
+                                if sub2:IsA("Frame") and sub2.Visible then
+                                    tracked = true
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            if titleLbl then
+                local titleText = titleLbl.Text:gsub("^✔%s*", "")
+                local progText = progressLbl and progressLbl.Text or ""
+                local isDone = progText == "DONE" or titleLbl.Text:find("✔") ~= nil
+                local qType, qKey = parseQuestText(titleText)
+                table.insert(rows, {
+                    slot = idx,
+                    text = titleText,
+                    progress = progText,
+                    done = isDone,
+                    tracked = tracked,
+                    qType = qType,
+                    qKey = qKey,
+                })
+            end
+        end
+    end
+    return rows
+end
+
+local function getTargetQuest()
+    local rows = readQuestRowsFromHUD()
+    if #rows == 0 then
+        return nil
+    end
+
+    local mode = State.questSlotMode
+    if mode == "Slot 1" or mode == "Slot 2" or mode == "Slot 3" then
+        local idx = tonumber(mode:match("%d"))
+        local r = rows[idx]
+        if r and not r.done then
+            return r
+        end
+    elseif mode == "Tracked Only" then
+        for _, r in ipairs(rows) do
+            if r.tracked and not r.done then
+                return r
+            end
+        end
+        return nil
+    end
+
+    -- "Tracked (Auto Fallback)"
+    for _, r in ipairs(rows) do
+        if r.tracked and not r.done and r.qType ~= "Survive" then
+            return r
+        end
+    end
+    for _, r in ipairs(rows) do
+        if not r.done and r.qType ~= "Survive" and (r.qType ~= "PlayerKill" or State.auraTargetPlayers) then
+            return r
+        end
+    end
+    for _, r in ipairs(rows) do
+        if not r.done then
+            return r
+        end
+    end
+    return nil
+end
+
+-- Build Luna UI
+local Window = Luna:CreateWindow({
+    Name = "Be a Snake [NEW]",
+    Subtitle = "limit Hub | Ctrl = Toggle UI",
+    LoadingEnabled = false,
+    KeySystem = false,
+})
+
+-- Find our newly created Luna UI ScreenGui for instant Ctrl toggling
+local lunaScreenGui = nil
+do
+    local after = findLunaGuis()
+    for gui in pairs(after) do
+        if not existingLuna[gui] then
+            lunaScreenGui = gui
+            break
+        end
+    end
+    if not lunaScreenGui then
+        for gui in pairs(after) do
+            lunaScreenGui = gui
+            break
+        end
+    end
+end
+
+local Tabs = {
+    Farm = Window:CreateTab({ Name = "Auto Farm", Icon = "view_in_ar", ImageSource = "Material", ShowTitle = true }),
+    Combat = Window:CreateTab({ Name = "Combat & Auto", Icon = "gavel", ImageSource = "Material", ShowTitle = true }),
+    ESP = Window:CreateTab({ Name = "ESP", Icon = "pageview", ImageSource = "Material", ShowTitle = true }),
+    Movement = Window:CreateTab({ Name = "Movement", Icon = "location_searching", ImageSource = "Material", ShowTitle = true }),
+    Misc = Window:CreateTab({ Name = "Misc", Icon = "settings", ImageSource = "Material", ShowTitle = true }),
+}
+
+-- Farm Tab
+Tabs.Farm:CreateSection("Auto Quest")
+local questStatusLabel = Tabs.Farm:CreateLabel({
+    Text = "Target Quest: Waiting...",
+    Style = 2,
+})
+Tabs.Farm:CreateToggle({
+    Name = "Auto Do Target Quest",
+    Description = "Automatically completes your tracked/target quest",
+    CurrentValue = false,
+    Callback = function(v) State.autoQuest = v end,
+})
+Tabs.Farm:CreateDropdown({
+    Name = "Target Quest Mode",
+    Description = "Choose tracked quest or a specific quest slot",
+    Options = {"Tracked (Auto Fallback)", "Tracked Only", "Slot 1", "Slot 2", "Slot 3"},
+    CurrentOption = "Tracked (Auto Fallback)",
+    MultipleOptions = false,
+    Callback = function(opt)
+        State.questSlotMode = (type(opt) == "table" and opt[1]) or opt or "Tracked (Auto Fallback)"
+    end,
+})
+
+Tabs.Farm:CreateSection("Orb & Prey Farming")
+Tabs.Farm:CreateToggle({
+    Name = "Auto Farm Orbs",
+    Description = "Collects free XP orbs (skips Robux Rainbow Orbs)",
+    CurrentValue = false,
+    Callback = function(v) State.autoOrb = v end,
+})
+Tabs.Farm:CreateToggle({
+    Name = "Auto Farm Breakables (Eggs)",
+    Description = "Moves to egg clutches/burrows and attacks them",
+    CurrentValue = false,
+    Callback = function(v) State.autoBreakable = v end,
+})
+Tabs.Farm:CreateToggle({
+    Name = "Auto Farm Prey (NPCs)",
+    Description = "Hunts NPC creatures in workspace.Mice",
+    CurrentValue = false,
+    Callback = function(v) State.autoPrey = v end,
+})
+Tabs.Farm:CreateDropdown({
+    Name = "Farm Movement Mode",
+    Description = "Glide moves smoothly; Teleport snaps directly",
+    Options = {"Glide", "Teleport"},
+    CurrentOption = "Glide",
+    MultipleOptions = false,
+    Callback = function(opt)
+        State.farmMode = (type(opt) == "table" and opt[1]) or opt or "Glide"
+    end,
+})
+Tabs.Farm:CreateSlider({
+    Name = "Glide Speed",
+    Range = {20, 300},
+    Increment = 5,
+    CurrentValue = 95,
+    Callback = function(v) State.farmSpeed = v end,
+})
+
+Tabs.Farm:CreateSection("Safe Mode")
+local safeStatusLabel = Tabs.Farm:CreateLabel({
+    Text = "Safe Mode: Off",
+    Style = 1,
+})
+Tabs.Farm:CreateToggle({
+    Name = "Safe Mode (Dodge Players & Low HP)",
+    Description = "Flees high when enemy players approach or HP drops low",
+    CurrentValue = false,
+    Callback = function(v) State.safeMode = v end,
+})
+Tabs.Farm:CreateSlider({
+    Name = "Enemy Dodge Distance",
+    Range = {40, 250},
+    Increment = 10,
+    CurrentValue = 100,
+    Callback = function(v) State.safeEnemyDist = v end,
+})
+Tabs.Farm:CreateSlider({
+    Name = "Low HP Retreat (%)",
+    Range = {10, 75},
+    Increment = 5,
+    CurrentValue = 35,
+    Callback = function(v) State.safeLowHpPct = v end,
+})
+
+-- Combat & Auto Tab
+Tabs.Combat:CreateSection("Reach & NPC Protection")
+Tabs.Combat:CreateToggle({
+    Name = "Increase Attack Reach",
+    Description = "Extends BiteReach / NibbleReach and Aura range",
+    CurrentValue = false,
+    Callback = function(v)
+        State.reachEnabled = v
+        applyReachPatch()
+    end,
+})
+Tabs.Combat:CreateSlider({
+    Name = "Extra Reach (+Studs)",
+    Range = {0, 45},
+    Increment = 1,
+    CurrentValue = 18,
+    Callback = function(v)
+        State.extraReach = v
+        applyReachPatch()
+    end,
+})
+Tabs.Combat:CreateToggle({
+    Name = "Anti-NPC Hit (Auto Evade)",
+    Description = "Keeps you above hostile NPCs so they cannot hit you while walking",
+    CurrentValue = true,
+    Callback = function(v) State.antiNpcHit = v end,
+})
+Tabs.Combat:CreateToggle({
+    Name = "NPC Safe Hover (Farm/Quest)",
+    Description = "Hovers safely above NPCs by their scale while attacking",
+    CurrentValue = true,
+    Callback = function(v) State.npcSafeHover = v end,
+})
+Tabs.Combat:CreateToggle({
+    Name = "Safe Blink-Strike (Small Snake Fix)",
+    Description = "Blinks in for 1 frame to hit giant NPCs when hover > reach",
+    CurrentValue = true,
+    Callback = function(v) State.npcBlinkAttack = v end,
+})
+Tabs.Combat:CreateSlider({
+    Name = "Min Safe Hover Height",
+    Range = {8, 30},
+    Increment = 1,
+    CurrentValue = 14,
+    Callback = function(v) State.safeHoverHeight = v end,
+})
+
+Tabs.Combat:CreateSection("Combat Aura")
+Tabs.Combat:CreateToggle({
+    Name = "Kill Aura / Auto Bite",
+    Description = "Automatically bites or nibbles targets within range",
+    CurrentValue = false,
+    Callback = function(v) State.killAura = v end,
+})
+Tabs.Combat:CreateToggle({
+    Name = "Aura Target Enemy Players",
+    Description = "Also attacks non-teammate players without spawn protection",
+    CurrentValue = false,
+    Callback = function(v) State.auraTargetPlayers = v end,
+})
+Tabs.Combat:CreateSlider({
+    Name = "Aura Range",
+    Range = {10, 60},
+    Increment = 1,
+    CurrentValue = 28,
+    Callback = function(v) State.auraRange = v end,
+})
+Tabs.Combat:CreateToggle({
+    Name = "Auto Pounce",
+    Description = "Uses Pounce on nearby targets off cooldown",
+    CurrentValue = false,
+    Callback = function(v) State.autoPounce = v end,
+})
+
+Tabs.Combat:CreateSection("Progression & Respawn")
+Tabs.Combat:CreateToggle({
+    Name = "Auto Evolve",
+    Description = "Automatically evolves when TreeReady is unlocked",
+    CurrentValue = false,
+    Callback = function(v) State.autoEvolve = v end,
+})
+Tabs.Combat:CreateToggle({
+    Name = "Auto Claim Playtime",
+    Description = "Periodically claims ready playtime cash gifts",
+    CurrentValue = false,
+    Callback = function(v) State.autoPlaytime = v end,
+})
+Tabs.Combat:CreateToggle({
+    Name = "Auto Play / Respawn",
+    Description = "Automatically spawns from title or death screen",
+    CurrentValue = false,
+    Callback = function(v) State.autoRespawn = v end,
+})
+Tabs.Combat:CreateButton({
+    Name = "Play / Respawn Now",
+    Description = "Fires TitleScreen Play or RequestSpawn Respawn",
+    Callback = function()
+        if LocalPlayer:GetAttribute("OnTitle") then
+            GameRemotes.TitleScreen:FireServer("Play")
+        else
+            GameRemotes.RequestSpawn:FireServer("Respawn")
+        end
+    end,
+})
+
+Tabs.Combat:CreateSection("Auto Card Select (Traits)")
+local traitStatusLabel = Tabs.Combat:CreateLabel({
+    Text = "Last Picked Card: None",
+    Style = 1,
+})
+local TRAIT_STAT_OPTIONS = {
+    "XPGain",
+    "Damage",
+    "AttackSpeed",
+    "Reach",
+    "Speed",
+    "Lifesteal",
+    "Crit",
+    "Health",
+    "Armor",
+    "Healing",
+    "Stamina",
+    "SprintCost",
+}
+Tabs.Combat:CreateToggle({
+    Name = "Auto Card Select (Traits)",
+    Description = "Automatically picks the best offered trait card on level up",
+    CurrentValue = false,
+    Callback = function(v) State.autoPickTrait = v end,
+})
+Tabs.Combat:CreateDropdown({
+    Name = "Card Priority Mode",
+    Description = "How rarity vs preferred stat are ranked",
+    Options = {"Rarity > Stat Priority", "Stat Priority > Rarity", "Balanced Score"},
+    CurrentOption = "Rarity > Stat Priority",
+    MultipleOptions = false,
+    Callback = function(opt)
+        State.traitMode = (type(opt) == "table" and opt[1]) or opt or "Rarity > Stat Priority"
+    end,
+})
+Tabs.Combat:CreateDropdown({
+    Name = "Priority #1 Stat",
+    Options = TRAIT_STAT_OPTIONS,
+    CurrentOption = "XPGain",
+    MultipleOptions = false,
+    Callback = function(opt)
+        State.traitPrio1 = (type(opt) == "table" and opt[1]) or opt or "XPGain"
+    end,
+})
+Tabs.Combat:CreateDropdown({
+    Name = "Priority #2 Stat",
+    Options = TRAIT_STAT_OPTIONS,
+    CurrentOption = "Damage",
+    MultipleOptions = false,
+    Callback = function(opt)
+        State.traitPrio2 = (type(opt) == "table" and opt[1]) or opt or "Damage"
+    end,
+})
+Tabs.Combat:CreateDropdown({
+    Name = "Priority #3 Stat",
+    Options = TRAIT_STAT_OPTIONS,
+    CurrentOption = "AttackSpeed",
+    MultipleOptions = false,
+    Callback = function(opt)
+        State.traitPrio3 = (type(opt) == "table" and opt[1]) or opt or "AttackSpeed"
+    end,
+})
+Tabs.Combat:CreateDropdown({
+    Name = "Priority #4 Stat",
+    Options = TRAIT_STAT_OPTIONS,
+    CurrentOption = "Speed",
+    MultipleOptions = false,
+    Callback = function(opt)
+        State.traitPrio4 = (type(opt) == "table" and opt[1]) or opt or "Speed"
+    end,
+})
+Tabs.Combat:CreateToggle({
+    Name = "Avoid Negative Catch Cards",
+    Description = "Prefers clean trait cards without a downside when available",
+    CurrentValue = true,
+    Callback = function(v) State.avoidCatchTraits = v end,
+})
+
+-- ESP Tab
+Tabs.ESP:CreateSection("Visual Overlays")
+Tabs.ESP:CreateToggle({
+    Name = "Player ESP",
+    Description = "Shows players, HP, animal/level, and distance",
+    CurrentValue = false,
+    Callback = function(v) State.espPlayers = v end,
+})
+Tabs.ESP:CreateToggle({
+    Name = "Rainbow Orb ESP (Robux)",
+    Description = "Highlights paid Robux RainbowOrbs (+30 Levels) on map",
+    CurrentValue = false,
+    Callback = function(v) State.espRainbow = v end,
+})
+Tabs.ESP:CreateToggle({
+    Name = "Breakables / Eggs ESP",
+    Description = "Highlights egg clutches with remaining HP",
+    CurrentValue = false,
+    Callback = function(v) State.espBreakables = v end,
+})
+Tabs.ESP:CreateToggle({
+    Name = "NPC / Prey ESP",
+    Description = "Highlights wild NPCs within ESP max distance",
+    CurrentValue = false,
+    Callback = function(v) State.espPrey = v end,
+})
+Tabs.ESP:CreateSlider({
+    Name = "ESP Max Distance",
+    Range = {100, 2000},
+    Increment = 50,
+    CurrentValue = 800,
+    Callback = function(v) State.espMaxDist = v end,
+})
+
+-- Movement Tab
+Tabs.Movement:CreateSection("Speed & Stamina")
+Tabs.Movement:CreateToggle({
+    Name = "Custom WalkSpeed",
+    Description = "Overrides SnakeClient / RatControls speed limits",
+    CurrentValue = false,
+    Callback = function(v) State.speedEnabled = v end,
+})
+Tabs.Movement:CreateSlider({
+    Name = "WalkSpeed",
+    Range = {16, 200},
+    Increment = 2,
+    CurrentValue = 55,
+    Callback = function(v) State.walkSpeed = v end,
+})
+Tabs.Movement:CreateToggle({
+    Name = "Infinite Stamina (Client)",
+    Description = "Prevents client exhaustion and maintains full stamina bar",
+    CurrentValue = false,
+    Callback = function(v) State.infStamina = v end,
+})
+
+Tabs.Movement:CreateSection("Flight, NoClip & Jump")
+local updatingFlyUI = false
+local flyToggle
+local function setFly(val)
+    State.flyEnabled = val
+    if not val then
+        local _, _, hum = getCharParts()
+        if hum then
+            hum.PlatformStand = false
+        end
+    end
+end
+flyToggle = Tabs.Movement:CreateToggle({
+    Name = "Fly",
+    Description = "Free flight (Space = Up, Q / C = Down)",
+    CurrentValue = false,
+    Callback = function(v)
+        if updatingFlyUI then return end
+        setFly(v)
+    end,
+})
+Tabs.Movement:CreateBind({
+    Name = "Fly Keybind",
+    Description = "Toggle Fly on keypress",
+    CurrentBind = "F",
+    HoldToInteract = false,
+    Callback = function()
+        local nextVal = not State.flyEnabled
+        setFly(nextVal)
+        updatingFlyUI = true
+        pcall(function() flyToggle:Set({ CurrentValue = nextVal }) end)
+        updatingFlyUI = false
+    end,
+})
+Tabs.Movement:CreateSlider({
+    Name = "Fly Speed",
+    Range = {20, 250},
+    Increment = 5,
+    CurrentValue = 75,
+    Callback = function(v) State.flySpeed = v end,
+})
+
+local updatingNoclipUI = false
+local noclipToggle
+local function restoreNoclip()
+    for part, orig in pairs(noclipSaved) do
+        if part and part.Parent then
+            pcall(function() part.CanCollide = orig end)
+        end
+    end
+    table.clear(noclipSaved)
+end
+local function setNoclip(val)
+    State.noclipEnabled = val
+    if not val then
+        restoreNoclip()
+    end
+end
+noclipToggle = Tabs.Movement:CreateToggle({
+    Name = "NoClip",
+    Description = "Walk through terrain obstacles and walls",
+    CurrentValue = false,
+    Callback = function(v)
+        if updatingNoclipUI then return end
+        setNoclip(v)
+    end,
+})
+Tabs.Movement:CreateBind({
+    Name = "NoClip Keybind",
+    Description = "Toggle NoClip on keypress",
+    CurrentBind = "N",
+    HoldToInteract = false,
+    Callback = function()
+        local nextVal = not State.noclipEnabled
+        setNoclip(nextVal)
+        updatingNoclipUI = true
+        pcall(function() noclipToggle:Set({ CurrentValue = nextVal }) end)
+        updatingNoclipUI = false
+    end,
+})
+Tabs.Movement:CreateToggle({
+    Name = "Infinite Jump",
+    Description = "Allows jumping repeatedly in mid-air",
+    CurrentValue = false,
+    Callback = function(v) State.infJump = v end,
+})
+
+-- Misc Tab
+Tabs.Misc:CreateSection("UI & Utilities")
+Tabs.Misc:CreateToggle({
+    Name = "Press Ctrl to Toggle UI",
+    Description = "Press Left Ctrl or Right Ctrl to hide/show this menu",
+    CurrentValue = true,
+    Callback = function(v) State.ctrlToggleUI = v end,
+})
+Tabs.Misc:CreateButton({
+    Name = "Teleport to Nearest Rainbow Orb",
+    Description = "Instantly moves to the closest RainbowOrb",
+    Callback = function()
+        local _, root = getCharParts()
+        if not root then
+            Luna:Notification({ Title = "Not Spawned", Content = "Spawn into the game first.", Icon = "warning", ImageSource = "Material" })
+            return
+        end
+        local inst, pos = findNearestInFolder("RainbowOrbs", root.Position)
+        if inst and pos then
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.CFrame = CFrame.new(pos + Vector3.new(0, 1.5, 0))
+        else
+            Luna:Notification({ Title = "None Found", Content = "No RainbowOrb available right now.", Icon = "info", ImageSource = "Material" })
+        end
+    end,
+})
+Tabs.Misc:CreateToggle({
+    Name = "Anti-AFK",
+    Description = "Prevents idle kick after 20 minutes",
+    CurrentValue = true,
+    Callback = function(v) State.antiAfk = v end,
+})
+Tabs.Misc:CreateButton({
+    Name = "Unload Script",
+    Description = "Stops all loops, removes ESP drawings, and closes UI",
+    Callback = function()
+        destroyed = true
+        State.reachEnabled = false
+        applyReachPatch()
+        setFly(false)
+        setNoclip(false)
+        pcall(function() RunService:UnbindFromRenderStep("BAS_MoveOverride") end)
+        for _, entry in pairs(espCache) do
+            pcall(function() entry.text:Remove() end)
+            pcall(function() entry.dot:Remove() end)
+        end
+        table.clear(espCache)
+        cleanupLunaSliderLoops()
+        pcall(function() Luna:Destroy() end)
+    end,
+})
+
+-- Ctrl Key Toggle for Luna UI
+STATE.connect(UserInputService.InputBegan, function(input)
+    if destroyed or not State.ctrlToggleUI then
+        return
+    end
+    if UserInputService:GetFocusedTextBox() then
+        return
+    end
+    if input.KeyCode == Enum.KeyCode.LeftControl or input.KeyCode == Enum.KeyCode.RightControl then
+        if lunaScreenGui and lunaScreenGui.Parent then
+            lunaScreenGui.Enabled = not lunaScreenGui.Enabled
+        end
+    end
+end)
+
+-- Track QuestUpdate remote payloads too
+local questConn = GameRemotes:FindFirstChild("QuestUpdate")
+if questConn then
+    STATE.connect(questConn.OnClientEvent, function(data)
+        lastQuestData = data
+    end)
+end
+
+-- Auto Card Select Priority (TraitOffer -> PickTrait)
+local FALLBACK_STAT_ORDER = {
+    XPGain = 12,
+    Damage = 11,
+    AttackSpeed = 10,
+    Reach = 9,
+    Speed = 8,
+    Lifesteal = 7,
+    Crit = 6,
+    Health = 5,
+    Armor = 4,
+    Healing = 3,
+    Stamina = 2,
+    SprintCost = 1,
+}
+
+local function parseTraitFallback(cardId)
+    if TraitDefs and TraitDefs.Get then
+        local ok, info = pcall(TraitDefs.Get, cardId)
+        if ok and info then
+            return {
+                statId = info.Stat and info.Stat.Id or "",
+                name = info.Name or cardId,
+                rarityRank = info.Rarity and info.Rarity.Rank or 1,
+                rarityName = info.Rarity and info.Rarity.Name or "COMMON",
+                hasCatch = info.Catch ~= nil,
+            }
+        end
+    end
+    local s, r, c = tostring(cardId):match("^(%w+)_(%w+)_(%w+)$")
+    if not s then
+        s, r = tostring(cardId):match("^(%w+)_(%w+)$")
+    end
+    local rMap = { Common = 1, Rare = 2, Epic = 3, Legendary = 4 }
+    return {
+        statId = s or tostring(cardId),
+        name = s or tostring(cardId),
+        rarityRank = rMap[r] or 1,
+        rarityName = r or "Common",
+        hasCatch = c ~= nil,
+    }
+end
+
+local function getStatPriorityScore(statId)
+    if statId == State.traitPrio1 then return 1000 end
+    if statId == State.traitPrio2 then return 900 end
+    if statId == State.traitPrio3 then return 800 end
+    if statId == State.traitPrio4 then return 700 end
+    return (FALLBACK_STAT_ORDER[statId] or 0) * 10
+end
+
+local function scoreTraitCard(cardId)
+    local info = parseTraitFallback(cardId)
+    local statScore = getStatPriorityScore(info.statId)
+    local rarityRank = info.rarityRank
+    local catchPenalty = (State.avoidCatchTraits and info.hasCatch) and -50000 or 0
+
+    local score = 0
+    if State.traitMode == "Stat Priority > Rarity" then
+        score = statScore * 100 + rarityRank * 10 + catchPenalty
+    elseif State.traitMode == "Balanced Score" then
+        score = rarityRank * 400 + statScore + catchPenalty
+    else
+        -- "Rarity > Stat Priority"
+        score = rarityRank * 10000 + statScore + catchPenalty
+    end
+    return score, info
+end
+
+local traitOfferRemote = GameRemotes:FindFirstChild("TraitOffer")
+if traitOfferRemote then
+    STATE.connect(traitOfferRemote.OnClientEvent, function(offers)
+        if destroyed or not State.autoPickTrait then
+            return
+        end
+        if type(offers) ~= "table" or #offers == 0 then
+            return
+        end
+
+        local bestIdx, bestScore, bestInfo = 1, -math.huge, nil
+        for i, cardId in ipairs(offers) do
+            local sc, info = scoreTraitCard(cardId)
+            if sc > bestScore then
+                bestScore = sc
+                bestIdx = i
+                bestInfo = info
+            end
+        end
+
+        task.delay(0.35, function()
+            if destroyed or not State.autoPickTrait then
+                return
+            end
+            local pickRemote = GameRemotes:FindFirstChild("PickTrait")
+            if pickRemote then
+                pickRemote:FireServer(bestIdx)
+                if bestInfo then
+                    pcall(function()
+                        traitStatusLabel:Set(string.format("Last Picked: %s (%s)", bestInfo.name, bestInfo.rarityName))
+                    end)
+                end
+            end
+        end)
+    end)
+end
+
+-- Movement Override & Fly (Priority 300 runs after SnakeClient's Input+1 = 101)
+pcall(function() RunService:UnbindFromRenderStep("BAS_MoveOverride") end)
+RunService:BindToRenderStep("BAS_MoveOverride", Enum.RenderPriority.Character.Value, function(dt)
+    if destroyed or not STATE.alive() then
+        return
+    end
+    local char, root, hum = getCharParts()
+    if not char then
+        return
+    end
+
+    if State.infStamina then
+        LocalPlayer:SetAttribute("Exhausted", false)
+        local maxStam = LocalPlayer:GetAttribute("MaxStamina") or 100
+        LocalPlayer:SetAttribute("Stamina", maxStam)
+    end
+
+    if State.flyEnabled then
+        hum.PlatformStand = true
+        local cam = workspace.CurrentCamera
+        local moveVec = Vector3.zero
+        if cam then
+            if UserInputService:IsKeyDown(Enum.KeyCode.W) then moveVec += cam.CFrame.LookVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.S) then moveVec -= cam.CFrame.LookVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.D) then moveVec += cam.CFrame.RightVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.A) then moveVec -= cam.CFrame.RightVector end
+            if UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+                moveVec += Vector3.new(0, 1, 0)
+            end
+            if UserInputService:IsKeyDown(Enum.KeyCode.Q) or UserInputService:IsKeyDown(Enum.KeyCode.C) then
+                moveVec -= Vector3.new(0, 1, 0)
+            end
+        end
+        root.AssemblyLinearVelocity = Vector3.zero
+        if moveVec.Magnitude > 0.01 then
+            root.CFrame = root.CFrame + moveVec.Unit * (State.flySpeed * dt)
+        end
+    elseif State.speedEnabled then
+        hum.WalkSpeed = State.walkSpeed
+        if hum.MoveDirection.Magnitude > 0.05 then
+            local curVel = root.AssemblyLinearVelocity
+            local flat = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z)
+            if flat.Magnitude > 0.01 then
+                local desired = flat.Unit * State.walkSpeed
+                root.AssemblyLinearVelocity = Vector3.new(desired.X, curVel.Y, desired.Z)
+            end
+        end
+    end
+
+    -- Anti-NPC Hit (Manual Walk Protection): keep above any nearby hostile NPC's melee reach
+    if State.antiNpcHit and not State.flyEnabled and not (State.autoQuest or State.autoPrey or State.autoBreakable or State.autoOrb) then
+        local mice = workspace:FindFirstChild("Mice")
+        if mice then
+            local myPos = root.Position
+            local neededY = nil
+            for _, npc in ipairs(mice:GetChildren()) do
+                if isValidPrey(npc) and (npc:GetAttribute("NpcDamage") or 0) > 0 then
+                    local npcPos = getModelPos(npc)
+                    if npcPos then
+                        local scale = getNpcScale(npc)
+                        local dangerHoriz = 5.5 + 3.2 * scale
+                        local safeTopY = npcPos.Y + 6 + 4.2 * scale
+                        local horizDist = Vector3.new(myPos.X - npcPos.X, 0, myPos.Z - npcPos.Z).Magnitude
+                        if horizDist <= dangerHoriz and myPos.Y < safeTopY and myPos.Y >= npcPos.Y - 6 then
+                            if not neededY or safeTopY > neededY then
+                                neededY = safeTopY
+                            end
+                        end
+                    end
+                end
+            end
+            if neededY then
+                local vel = root.AssemblyLinearVelocity
+                root.AssemblyLinearVelocity = Vector3.new(vel.X, math.max(0, vel.Y), vel.Z)
+                root.CFrame = CFrame.new(myPos.X, neededY, myPos.Z) * (root.CFrame - root.CFrame.Position)
+            end
+        end
+    end
+end)
+
+-- NoClip loop
+STATE.connect(RunService.Stepped, function()
+    if destroyed or not State.noclipEnabled then
+        return
+    end
+    local char = LocalPlayer.Character
+    if not char then
+        return
+    end
+    for _, desc in ipairs(char:GetDescendants()) do
+        if desc:IsA("BasePart") then
+            if noclipSaved[desc] == nil then
+                noclipSaved[desc] = desc.CanCollide
+            end
+            desc.CanCollide = false
+        end
+    end
+end)
+
+-- Infinite Jump
+STATE.connect(UserInputService.JumpRequest, function()
+    if destroyed or not State.infJump then
+        return
+    end
+    local _, _, hum = getCharParts()
+    if hum then
+        hum:ChangeState(Enum.HumanoidStateType.Jumping)
+    end
+end)
+
+-- Anti-AFK
+STATE.connect(LocalPlayer.Idled, function()
+    if destroyed or not State.antiAfk then
+        return
+    end
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end)
+
+-- ESP system (WorldToViewportPoint, no NumSides on Circle)
+local function getOrCreateESP(key)
+    local entry = espCache[key]
+    if entry then
+        return entry
+    end
+    local txt = Drawing.new("Text")
+    txt.Size = 14
+    txt.Center = true
+    txt.Outline = true
+    txt.Font = 2
+    txt.Visible = false
+
+    local dot = Drawing.new("Circle")
+    dot.Radius = 4
+    dot.Filled = true
+    dot.Thickness = 1
+    dot.Visible = false
+
+    entry = { text = txt, dot = dot }
+    espCache[key] = entry
+    return entry
+end
+
+local function hideESPEntry(entry)
+    entry.text.Visible = false
+    entry.dot.Visible = false
+end
+
+local function drawESPTarget(seen, key, worldPos, label, color, cam, myPos)
+    local dist = (worldPos - myPos).Magnitude
+    if dist > State.espMaxDist then
+        return
+    end
+    local vp, onScreen = cam:WorldToViewportPoint(worldPos)
+    if not onScreen or vp.Z <= 0 then
+        return
+    end
+    seen[key] = true
+    local entry = getOrCreateESP(key)
+    entry.dot.Position = Vector2.new(vp.X, vp.Y)
+    entry.dot.Color = color
+    entry.dot.Visible = true
+
+    entry.text.Position = Vector2.new(vp.X, vp.Y - 18)
+    entry.text.Text = string.format("%s [%.0fm]", label, dist)
+    entry.text.Color = color
+    entry.text.Visible = true
+end
+
+STATE.connect(RunService.RenderStepped, function()
+    if destroyed then
+        return
+    end
+    local cam = workspace.CurrentCamera
+    if not cam then
+        return
+    end
+    local _, root = getCharParts()
+    local myPos = root and root.Position or cam.CFrame.Position
+    local seen = {}
+
+    if State.espPlayers then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and plr.Character then
+                local pos = getModelPos(plr.Character)
+                local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+                if pos and hum and hum.Health > 0 then
+                    local team = isTeammate(plr)
+                    local color = team and Color3.fromRGB(90, 240, 130) or Color3.fromRGB(255, 85, 85)
+                    local lvl = plr:GetAttribute("Level") or "?"
+                    local animal = plr:GetAttribute("Animal") or plr:GetAttribute("Species") or ""
+                    local lbl = string.format("%s (%s Lv.%s) %.0f HP", plr.DisplayName, animal, tostring(lvl), hum.Health)
+                    drawESPTarget(seen, plr.Character, pos + Vector3.new(0, 2.5, 0), lbl, color, cam, myPos)
+                end
+            end
+        end
+    end
+
+    if State.espRainbow then
+        local rFolder = workspace:FindFirstChild("RainbowOrbs")
+        if rFolder then
+            for _, orb in ipairs(rFolder:GetChildren()) do
+                local pos = getModelPos(orb)
+                if pos then
+                    drawESPTarget(seen, orb, pos, "Rainbow Orb", Color3.fromRGB(255, 110, 255), cam, myPos)
+                end
+            end
+        end
+    end
+
+    if State.espBreakables then
+        local bFolder = workspace:FindFirstChild("Breakables")
+        if bFolder then
+            for _, brk in ipairs(bFolder:GetChildren()) do
+                if not isOnlyForOther(brk) and isValidBreakable(brk) then
+                    local pos = getModelPos(brk)
+                    if pos then
+                        local hp = brk:GetAttribute("Health") or 0
+                        local dName = brk:GetAttribute("DisplayName") or brk.Name
+                        drawESPTarget(seen, brk, pos + Vector3.new(0, 2, 0), string.format("%s (%.0f HP)", dName, hp), Color3.fromRGB(255, 210, 80), cam, myPos)
+                    end
+                end
+            end
+        end
+    end
+
+    if State.espPrey then
+        local mFolder = workspace:FindFirstChild("Mice")
+        if mFolder then
+            for _, npc in ipairs(mFolder:GetChildren()) do
+                if not isOnlyForOther(npc) and isValidPrey(npc) then
+                    local pos = getModelPos(npc)
+                    local hum = npc:FindFirstChildOfClass("Humanoid")
+                    if pos and hum then
+                        drawESPTarget(seen, npc, pos + Vector3.new(0, 1.8, 0), string.format("%s (%.0f HP)", npc.Name, hum.Health), Color3.fromRGB(95, 220, 255), cam, myPos)
+                    end
+                end
+            end
+        end
+    end
+
+    for key, entry in pairs(espCache) do
+        if not seen[key] then
+            if not key or not key.Parent then
+                pcall(function() entry.text:Remove() end)
+                pcall(function() entry.dot:Remove() end)
+                espCache[key] = nil
+            else
+                hideESPEntry(entry)
+            end
+        end
+    end
+end)
+
+-- Helper to pick target for a quest
+local function pickQuestTarget(originPos, quest)
+    if not quest then
+        return nil, nil, nil
+    end
+    local qt, qk = quest.qType, quest.qKey
+
+    if qt == "Orb" then
+        local oi, op = findNearestInFolder("Orbs", originPos)
+        return oi, op, "Orb"
+    elseif qt == "Break" then
+        if qk then
+            local bi, bp = findNearestInFolder("Breakables", originPos, function(inst)
+                return isValidBreakable(inst) and inst:GetAttribute("Kind") == qk
+            end)
+            if bi and bp then return bi, bp, "Breakable" end
+        end
+        local bi, bp = findNearestInFolder("Breakables", originPos, isValidBreakable)
+        return bi, bp, "Breakable"
+    elseif qt == "Prey" then
+        if qk then
+            local mi, mp = findNearestInFolder("Mice", originPos, function(inst)
+                if not isValidPrey(inst) then return false end
+                local sp = inst:GetAttribute("Species")
+                return sp == qk or string.find(string.lower(inst.Name), string.lower(qk), 1, true) ~= nil
+            end)
+            if mi and mp then return mi, mp, "NPC" end
+        end
+        local mi, mp = findNearestInFolder("Mice", originPos, isValidPrey)
+        return mi, mp, "NPC"
+    elseif qt == "PlayerKill" then
+        local plr, pp = getNearestEnemyPlayer(originPos, 1500)
+        if plr and plr.Character and pp then
+            return plr.Character, pp, "Attack"
+        end
+    elseif qt == "XP" then
+        local bi, bp = findNearestInFolder("Breakables", originPos, isValidBreakable)
+        if bi and bp then return bi, bp, "Breakable" end
+        local oi, op = findNearestInFolder("Orbs", originPos)
+        return oi, op, "Orb"
+    elseif qt == "Survive" then
+        local oi, op = findNearestInFolder("Orbs", originPos)
+        return oi, op, "Orb"
+    end
+    return nil, nil, nil
+end
+
+-- Auto Farm + Safe Mode + Auto Quest Loop
+task.spawn(function()
+    local lastTick = os.clock()
+    local lastFarmAttack = 0
+    local lastStatusUpdate = 0
+    local safeAnchorY = nil
+
+    while STATE.alive() and not destroyed do
+        local now = os.clock()
+        local dt = math.clamp(now - lastTick, 0.01, 0.25)
+        lastTick = now
+
+        local _, root, hum = getCharParts()
+        local activeQuest = getTargetQuest()
+
+        -- Update UI Labels at ~2 Hz
+        if now - lastStatusUpdate >= 0.5 then
+            lastStatusUpdate = now
+            if activeQuest then
+                pcall(function()
+                    questStatusLabel:Set(string.format("Target (#%d): %s (%s)", activeQuest.slot, activeQuest.text, activeQuest.progress))
+                end)
+            else
+                pcall(function() questStatusLabel:Set("Target Quest: None / All Done") end)
+            end
+
+            if not State.safeMode then
+                pcall(function() safeStatusLabel:Set("Safe Mode: Off") end)
+            else
+                pcall(function() safeStatusLabel:Set("Safe Mode: " .. statusText) end)
+            end
+        end
+
+        if root and hum then
+            -- 1. Safe Mode check (Enemy player too close OR Low HP)
+            local retreating = false
+            if State.safeMode then
+                local hpPct = (hum.Health / math.max(hum.MaxHealth, 1)) * 100
+                local threatPlr, threatPos, threatDist = getNearestEnemyPlayer(root.Position, State.safeEnemyDist)
+
+                if hpPct <= State.safeLowHpPct then
+                    retreating = true
+                    statusText = string.format("Retreating (HP %.0f%%)", hpPct)
+                    safeAnchorY = safeAnchorY or math.max(root.Position.Y + 55, 85)
+                    local evadePos = Vector3.new(root.Position.X, safeAnchorY, root.Position.Z)
+                    if threatPos then
+                        local away = Vector3.new(root.Position.X - threatPos.X, 0, root.Position.Z - threatPos.Z)
+                        if away.Magnitude > 0.1 then
+                            evadePos = evadePos + away.Unit * 20
+                        end
+                    end
+                    stepMoveTowards(root, evadePos, dt)
+                elseif threatPlr and threatPos then
+                    retreating = true
+                    statusText = string.format("Dodging %s (%.0fm)", threatPlr.DisplayName, threatDist)
+                    safeAnchorY = safeAnchorY or math.max(root.Position.Y + 50, 80)
+                    local away = Vector3.new(root.Position.X - threatPos.X, 0, root.Position.Z - threatPos.Z)
+                    local awayDir = away.Magnitude > 0.1 and away.Unit or Vector3.new(1, 0, 0)
+                    local evadePos = Vector3.new(root.Position.X, safeAnchorY, root.Position.Z) + awayDir * 25
+                    stepMoveTowards(root, evadePos, dt)
+                else
+                    safeAnchorY = nil
+                    statusText = "Monitoring (Safe)"
+                end
+            else
+                safeAnchorY = nil
+            end
+
+            -- 2. Auto Quest / Auto Farm
+            if not retreating and (State.autoQuest or State.autoOrb or State.autoBreakable or State.autoPrey) then
+                local targetInst, targetPos, targetKind = nil, nil, nil
+
+                if State.autoQuest and activeQuest then
+                    targetInst, targetPos, targetKind = pickQuestTarget(root.Position, activeQuest)
+                end
+
+                if not targetInst and State.autoBreakable then
+                    local bInst, bPos = findNearestInFolder("Breakables", root.Position, isValidBreakable)
+                    if bInst and bPos then
+                        targetInst, targetPos, targetKind = bInst, bPos, "Breakable"
+                    end
+                end
+
+                if not targetInst and State.autoPrey then
+                    local pInst, pPos = findNearestInFolder("Mice", root.Position, isValidPrey)
+                    if pInst and pPos then
+                        targetInst, targetPos, targetKind = pInst, pPos, "NPC"
+                    end
+                end
+
+                if not targetInst and State.autoOrb then
+                    local oInst, oPos = findNearestInFolder("Orbs", root.Position)
+                    if oInst and oPos then
+                        targetInst, targetPos, targetKind = oInst, oPos, "Orb"
+                    end
+                end
+
+                if targetInst and targetPos then
+                    if targetKind == "NPC" or targetKind == "Breakable" or targetKind == "Attack" then
+                        local safeY = (targetKind == "NPC" and State.npcSafeHover) and getSafeHoverY(targetInst) or 2.5
+                        local engageSpot = targetPos + Vector3.new(0, safeY, 0)
+                        local distToSpot = (engageSpot - root.Position).Magnitude
+                        local distToTarget = (targetPos - root.Position).Magnitude
+
+                        if distToSpot > 3.5 then
+                            stepMoveTowards(root, engageSpot, dt)
+                        else
+                            root.AssemblyLinearVelocity = Vector3.zero
+                            root.CFrame = CFrame.new(engageSpot)
+                        end
+
+                        local serverReach = getLocalServerReach(targetInst)
+                        local atkCooldown = math.max(0.2, 1 / math.max((LocalPlayer.Character and LocalPlayer.Character:GetAttribute("AttackSpeed")) or 1.2, 0.5))
+                        if distToSpot <= 5 and now - lastFarmAttack >= atkCooldown then
+                            lastFarmAttack = now
+                            if targetKind == "NPC" and State.npcBlinkAttack and distToTarget > (serverReach - 1.5) then
+                                local strikeY = math.max(3, serverReach - 2.2)
+                                root.AssemblyLinearVelocity = Vector3.zero
+                                root.CFrame = CFrame.new(targetPos + Vector3.new(0, strikeY, 0))
+                                attackTarget(targetInst)
+                                RunService.Heartbeat:Wait()
+                                if root and root.Parent then
+                                    root.AssemblyLinearVelocity = Vector3.zero
+                                    root.CFrame = CFrame.new(targetPos + Vector3.new(0, safeY, 0))
+                                end
+                            elseif distToTarget <= math.max(serverReach, State.reachEnabled and (12 + State.extraReach) or serverReach) then
+                                attackTarget(targetInst)
+                            end
+                        end
+                    else
+                        stepMoveTowards(root, targetPos + Vector3.new(0, 1.2, 0), dt)
+                    end
+                end
+            end
+        end
+
+        task.wait(0.03)
+    end
+end)
+
+-- Combat Aura & Auto Progression Loop
+task.spawn(function()
+    local lastAttack = 0
+    local lastPounce = 0
+    local lastPlaytime = 0
+    local lastSpawnTry = 0
+
+    while STATE.alive() and not destroyed do
+        local now = os.clock()
+        local char, root = getCharParts()
+
+        if char and root then
+            if State.killAura or State.autoPounce then
+                local atkSpeed = math.max(char:GetAttribute("AttackSpeed") or 1.2, 0.5)
+                local cooldown = math.max(0.2, 1 / atkSpeed)
+                local target = findNearestAuraTarget(root.Position, getEffectiveAuraRange())
+                if target then
+                    if State.killAura and now - lastAttack >= cooldown then
+                        lastAttack = now
+                        attackTarget(target)
+                    end
+                    if State.autoPounce and now - lastPounce >= 5.1 then
+                        local pounce = GameRemotes:FindFirstChild("Pounce")
+                        if pounce then
+                            lastPounce = now
+                            pounce:FireServer(target)
+                        end
+                    end
+                end
+            end
+
+            if State.autoEvolve and (LocalPlayer:GetAttribute("TreeReady") or 0) == 1 then
+                local evolve = GameRemotes:FindFirstChild("Evolve")
+                if evolve then
+                    evolve:FireServer()
+                end
+            end
+        elseif State.autoRespawn and now - lastSpawnTry >= 1.5 then
+            lastSpawnTry = now
+            if LocalPlayer:GetAttribute("OnTitle") then
+                local ts = GameRemotes:FindFirstChild("TitleScreen")
+                if ts then ts:FireServer("Play") end
+            else
+                local rs = GameRemotes:FindFirstChild("RequestSpawn")
+                if rs then rs:FireServer("Respawn") end
+            end
+        end
+
+        if State.autoPlaytime and now - lastPlaytime >= 15 then
+            lastPlaytime = now
+            local pt = GameRemotes:FindFirstChild("Playtime")
+            if pt then
+                pcall(function() pt:InvokeServer("Claim") end)
+            end
+        end
+
+        task.wait(0.15)
+    end
+end)
+
+STATE.onCleanup(function()
+    destroyed = true
+    State.reachEnabled = false
+    applyReachPatch()
+    setFly(false)
+    setNoclip(false)
+    pcall(function() RunService:UnbindFromRenderStep("BAS_MoveOverride") end)
+    for _, entry in pairs(espCache) do
+        pcall(function() entry.text:Remove() end)
+        pcall(function() entry.dot:Remove() end)
+    end
+    table.clear(espCache)
+    cleanupLunaSliderLoops()
+    pcall(function() Luna:Destroy() end)
+end)
+
+Luna:Notification({
+    Title = "Be a Snake Hub Updated",
+    Content = "Added Safe Mode, Ctrl Toggle UI, Reach/Safe Hover & Auto Target Quest!",
+    Icon = "check_circle",
+    ImageSource = "Material",
+})
+print("BE_A_SNAKE_HUB_V2_LOADED")
