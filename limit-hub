@@ -12,7 +12,8 @@
 --   * Evolve cooldown, non-blocking Playtime claim, Pounce only on Humanoid
 --   * Noclip table cleanup, anti-NPC scan throttle, remote caching
 --   * Loops survive transient errors, single cleanup path
---   * Auto Eat after kill: follows corpses, triggers prompts/remotes, E fallback
+--   * Auto Eat after kill: tracks own corpse, species-correct attacks until consumed
+--   * ESP switched from Drawing to BillboardGui (Drawing overlay invisible in Real)
 
 getgenv().ConfirmLuna = true
 
@@ -1068,7 +1069,7 @@ end
 -- Build Luna UI
 local Window = Luna:CreateWindow({
     Name = "Be a Snake [NEW]",
-    Subtitle = "Limit Hub | Fixed | Ctrl = Toggle UI",
+    Subtitle = "Real MCP Hub | Fixed | Ctrl = Toggle UI",
     LoadingEnabled = false,
     KeySystem = false,
 })
@@ -1966,36 +1967,128 @@ STATE.connect(LocalPlayer.Idled, function()
     end)
 end)
 
--- ESP system (WorldToViewportPoint, no NumSides on Circle)
-local function getOrCreateESP(key)
+-- ESP system (BillboardGui based). Real's Drawing overlay did not render in
+-- this client, so use real GUI objects instead of Drawing objects.
+local espContainer = nil
+
+local function getEspContainer()
+    if espContainer and espContainer.Parent then
+        return espContainer
+    end
+
+    local parent = nil
+    pcall(function()
+        if gethui then
+            parent = gethui()
+        end
+    end)
+    if not parent then
+        pcall(function()
+            parent = game:GetService("CoreGui")
+        end)
+    end
+    if not parent then
+        parent = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    end
+    if not parent then
+        return nil
+    end
+
+    local folder = Instance.new("Folder")
+    folder.Name = "BAS_ESP"
+    local ok = pcall(function()
+        folder.Parent = parent
+    end)
+    if not ok then
+        pcall(function() folder:Destroy() end)
+        return nil
+    end
+    espContainer = folder
+    return folder
+end
+
+local function destroyESPEntry(entry)
+    if not entry then
+        return
+    end
+    if entry.gui then
+        pcall(function() entry.gui:Destroy() end)
+    end
+end
+
+local function getESPAdornee(inst)
+    if not inst or not inst.Parent then
+        return nil
+    end
+    if inst:IsA("BasePart") then
+        return inst
+    end
+    local hrp = inst:FindFirstChild("HumanoidRootPart")
+    if hrp and hrp:IsA("BasePart") then
+        return hrp
+    end
+    if inst:IsA("Model") then
+        if inst.PrimaryPart then
+            return inst.PrimaryPart
+        end
+        return inst:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function getOrCreateESP(key, adornee)
     local entry = espCache[key]
-    if entry then
+    if entry and entry.gui and entry.gui.Parent and entry.adornee == adornee then
         return entry
     end
-    local txt = Drawing.new("Text")
-    txt.Size = 14
-    txt.Center = true
-    txt.Outline = true
-    txt.Font = 2
-    txt.Visible = false
+    if entry then
+        destroyESPEntry(entry)
+        espCache[key] = nil
+    end
 
-    local dot = Drawing.new("Circle")
-    dot.Radius = 4
-    dot.Filled = true
-    dot.Thickness = 1
-    dot.Visible = false
+    local folder = getEspContainer()
+    if not folder or not adornee or not adornee.Parent then
+        return nil
+    end
 
-    entry = { text = txt, dot = dot }
+    local gui = Instance.new("BillboardGui")
+    gui.Name = "BAS_ESP_Label"
+    gui.Adornee = adornee
+    gui.AlwaysOnTop = true
+    gui.LightInfluence = 0
+    gui.ResetOnSpawn = false
+    gui.Size = UDim2.fromOffset(420, 32)
+    gui.MaxDistance = State.espMaxDist
+    gui.Parent = folder
+
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.BorderSizePixel = 0
+    label.Size = UDim2.fromScale(1, 1)
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 14
+    label.TextColor3 = Color3.new(1, 1, 1)
+    label.TextStrokeTransparency = 0.25
+    label.TextStrokeColor3 = Color3.new(0, 0, 0)
+    label.TextWrapped = false
+    label.Text = ""
+    label.Parent = gui
+
+    entry = { gui = gui, label = label, adornee = adornee }
     espCache[key] = entry
     return entry
 end
 
 local function hideESPEntry(entry)
-    entry.text.Visible = false
-    entry.dot.Visible = false
+    if entry and entry.gui then
+        entry.gui.Enabled = false
+    end
 end
 
-local function drawESPTarget(seen, key, worldPos, label, color, cam, myPos)
+local function updateESPTarget(seen, key, inst, worldPos, label, color, cam, myPos, heightOffset)
+    if not key or not inst or not inst.Parent then
+        return
+    end
     local dist = (worldPos - myPos).Magnitude
     if dist > State.espMaxDist then
         return
@@ -2004,22 +2097,34 @@ local function drawESPTarget(seen, key, worldPos, label, color, cam, myPos)
     if not onScreen or vp.Z <= 0 then
         return
     end
-    seen[key] = true
-    local entry = getOrCreateESP(key)
-    entry.dot.Position = Vector2.new(vp.X, vp.Y)
-    entry.dot.Color = color
-    entry.dot.Visible = true
+    local adornee = getESPAdornee(inst)
+    if not adornee then
+        return
+    end
+    local entry = getOrCreateESP(key, adornee)
+    if not entry then
+        return
+    end
 
-    entry.text.Position = Vector2.new(vp.X, vp.Y - 18)
-    entry.text.Text = string.format("%s [%.0fm]", label, dist)
-    entry.text.Color = color
-    entry.text.Visible = true
+    entry.gui.Enabled = true
+    entry.gui.MaxDistance = State.espMaxDist
+    entry.gui.StudsOffsetWorldSpace = Vector3.new(0, heightOffset or 2.5, 0)
+    entry.label.Text = string.format("%s [%.0fm]", label, dist)
+    entry.label.TextColor3 = color
+    seen[key] = true
 end
 
-STATE.connect(RunService.RenderStepped, function()
+local lastESPUpdate = 0
+STATE.connect(RunService.Heartbeat, function()
     if destroyed then
         return
     end
+    local now = os.clock()
+    if now - lastESPUpdate < 0.2 then
+        return
+    end
+    lastESPUpdate = now
+
     local cam = workspace.CurrentCamera
     if not cam then
         return
@@ -2039,7 +2144,7 @@ STATE.connect(RunService.RenderStepped, function()
                     local lvl = plr:GetAttribute("Level") or "?"
                     local animal = plr:GetAttribute("Animal") or plr:GetAttribute("Species") or ""
                     local lbl = string.format("%s (%s Lv.%s) %.0f HP", plr.DisplayName, animal, tostring(lvl), hum.Health)
-                    drawESPTarget(seen, plr.Character, pos + Vector3.new(0, 2.5, 0), lbl, color, cam, myPos)
+                    updateESPTarget(seen, plr.Character, plr.Character, pos + Vector3.new(0, 2.5, 0), lbl, color, cam, myPos, 3.0)
                 end
             end
         end
@@ -2051,7 +2156,7 @@ STATE.connect(RunService.RenderStepped, function()
             for _, orb in ipairs(rFolder:GetChildren()) do
                 local pos = getModelPos(orb)
                 if pos then
-                    drawESPTarget(seen, orb, pos, "Rainbow Orb", Color3.fromRGB(255, 110, 255), cam, myPos)
+                    updateESPTarget(seen, orb, orb, pos, "Rainbow Orb", Color3.fromRGB(255, 110, 255), cam, myPos, 1.5)
                 end
             end
         end
@@ -2064,9 +2169,9 @@ STATE.connect(RunService.RenderStepped, function()
                 if not isOnlyForOther(brk) and isValidBreakable(brk) then
                     local pos = getModelPos(brk)
                     if pos then
-                        local hp = brk:GetAttribute("Health") or 0
+                        local hp = tonumber(brk:GetAttribute("Health")) or 0
                         local dName = brk:GetAttribute("DisplayName") or brk.Name
-                        drawESPTarget(seen, brk, pos + Vector3.new(0, 2, 0), string.format("%s (%.0f HP)", dName, hp), Color3.fromRGB(255, 210, 80), cam, myPos)
+                        updateESPTarget(seen, brk, brk, pos + Vector3.new(0, 2, 0), string.format("%s (%.0f HP)", dName, hp), Color3.fromRGB(255, 210, 80), cam, myPos, 2.5)
                     end
                 end
             end
@@ -2081,7 +2186,7 @@ STATE.connect(RunService.RenderStepped, function()
                     local pos = getModelPos(npc)
                     local hum = npc:FindFirstChildOfClass("Humanoid")
                     if pos and hum then
-                        drawESPTarget(seen, npc, pos + Vector3.new(0, 1.8, 0), string.format("%s (%.0f HP)", npc.Name, hum.Health), Color3.fromRGB(95, 220, 255), cam, myPos)
+                        updateESPTarget(seen, npc, npc, pos + Vector3.new(0, 1.8, 0), string.format("%s (%.0f HP)", npc.Name, hum.Health), Color3.fromRGB(95, 220, 255), cam, myPos, 2.0)
                     end
                 end
             end
@@ -2090,9 +2195,8 @@ STATE.connect(RunService.RenderStepped, function()
 
     for key, entry in pairs(espCache) do
         if not seen[key] then
-            if not key or not key.Parent then
-                pcall(function() entry.text:Remove() end)
-                pcall(function() entry.dot:Remove() end)
+            if not key or not key.Parent or not entry.gui or not entry.gui.Parent then
+                destroyESPEntry(entry)
                 espCache[key] = nil
             else
                 hideESPEntry(entry)
@@ -2501,10 +2605,17 @@ STATE.onCleanup(function()
     setNoclip(false)
     pcall(function() RunService:UnbindFromRenderStep("BAS_MoveOverride") end)
     for _, entry in pairs(espCache) do
-        pcall(function() entry.text:Remove() end)
-        pcall(function() entry.dot:Remove() end)
+        pcall(function()
+            if entry.gui then
+                entry.gui:Destroy()
+            end
+        end)
     end
     table.clear(espCache)
+    if espContainer then
+        pcall(function() espContainer:Destroy() end)
+        espContainer = nil
+    end
     table.clear(noclipSaved)
     pcall(function() Luna:Destroy() end)
 end)
@@ -2524,7 +2635,7 @@ getgenv().BAS_Hub = {
 
 Luna:Notification({
     Title = "Be a Snake Hub Updated",
-    Content = "Fixed build: Safe Mode, Ctrl Toggle, Reach/Safe Hover & Auto Quest.",
+    Content = "Fixed build: Auto Quest eats kills, Auto Eat, and BillboardGui ESP.",
     Icon = "check_circle",
     ImageSource = "Material",
 })
