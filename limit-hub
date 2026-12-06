@@ -1,11 +1,10 @@
--- Be a Snake [NEW] Hub (Luna UI) -- FIXED BUILD
--- Fixes applied:
---   * Added STATE lifecycle shim (connect/alive/onCleanup/flush)
+-- Be a Snake [NEW] Hub (MacLib UI) -- FIXED BUILD
+-- UI migrated from Luna Interface Suite to MacLib (pinned release 9.Maclib / 1.2.6).
+-- Previous fixes retained:
 --   * Safe BiteReach / NibbleReach patching (function or number)
---   * Guarded Luna download + loadstring, pinned commit
---   * Removed destructive cleanupLunaSliderLoops hack
+--   * Guarded MacLib download + loadstring, pinned release URL
 --   * Fixed Rainbow Orb teleport filter
---   * Fixed quest slot indexing, parser, DONE detection and added HUD cache
+--   * Fixed quest slot indexing, parser, DONE detection and HUD cache
 --   * Respect auraTargetPlayers in quest fallback
 --   * Restore WalkSpeed on disable, species matching includes Rat/case-insensitive
 --   * Trait pick debounce + safer TraitDefs.Get call
@@ -13,9 +12,7 @@
 --   * Noclip table cleanup, anti-NPC scan throttle, remote caching
 --   * Loops survive transient errors, single cleanup path
 --   * Auto Eat after kill: tracks own corpse, species-correct attacks until consumed
---   * ESP switched from Drawing to BillboardGui (Drawing overlay invisible in Real)
-
-getgenv().ConfirmLuna = true
+--   * ESP uses BillboardGui (Drawing overlay invisible in Real)
 
 -- If this fixed build was executed before, unload the previous instance first.
 pcall(function()
@@ -64,74 +61,33 @@ local function baseNibbleReach(ratScale)
     return tonumber(origNibbleReach) or 2.2
 end
 
--- Snapshot helper for keeping track of Luna's ScreenGui(s) without relying on a
--- hard-coded name. The name filter is still used as a fallback.
-local function getGuiParents()
-    local parents = {}
-    pcall(function()
-        if gethui then
-            local hui = gethui()
-            if hui then
-                table.insert(parents, hui)
-            end
-        end
-    end)
-    pcall(function()
-        local coreGui = game:GetService("CoreGui")
-        if coreGui then
-            table.insert(parents, coreGui)
-        end
-    end)
-    local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    if playerGui then
-        table.insert(parents, playerGui)
-    end
-    return parents
-end
+-- Pinned MacLib source. "latest" would silently change under us, so use the
+-- release tag that matches the API used below (1.2.6 = tag 9.Maclib).
+local MACLIB_URL = "https://github.com/biggaboy212/Maclib/releases/download/9.Maclib/maclib.txt"
 
-local function snapshotScreenGuis(nameFilter)
-    local found = {}
-    for _, parent in ipairs(getGuiParents()) do
-        pcall(function()
-            for _, descendant in ipairs(parent:GetDescendants()) do
-                if descendant:IsA("ScreenGui") and (not nameFilter or descendant.Name == nameFilter) then
-                    found[descendant] = true
-                end
-            end
-        end)
-    end
-    return found
-end
-
-local existingGuis = snapshotScreenGuis(nil)
-
--- Pinned Luna source (was branch master before; branch updates would silently
--- change executed code).
-local LUNA_URL = "https://raw.githubusercontent.com/Nebula-Softworks/Luna-Interface-Suite/f714cba7b040b5100ad17cec1a4e5dc27c1f02a3/source.lua"
-
-local lunaSource
+local macLibSource
 do
     local ok, result = pcall(function()
-        return game:HttpGet(LUNA_URL)
+        return game:HttpGet(MACLIB_URL)
     end)
     if not ok or type(result) ~= "string" or #result == 0 then
-        error("[Be a Snake Hub] Could not download Luna UI: " .. tostring(result), 0)
+        error("[Be a Snake Hub] Could not download MacLib UI: " .. tostring(result), 0)
     end
-    lunaSource = result
+    macLibSource = result
 end
 
 if type(loadstring) ~= "function" then
     error("[Be a Snake Hub] loadstring is not available in this executor", 0)
 end
 
-local lunaChunk, lunaCompileError = loadstring(lunaSource)
-if not lunaChunk then
-    error("[Be a Snake Hub] Luna UI failed to compile: " .. tostring(lunaCompileError), 0)
+local macLibChunk, macLibCompileError = loadstring(macLibSource)
+if not macLibChunk then
+    error("[Be a Snake Hub] MacLib UI failed to compile: " .. tostring(macLibCompileError), 0)
 end
 
-local lunaOk, Luna = pcall(lunaChunk)
-if not lunaOk or type(Luna) ~= "table" then
-    error("[Be a Snake Hub] Luna UI failed to initialize: " .. tostring(Luna), 0)
+local macLibOk, MacLib = pcall(macLibChunk)
+if not macLibOk or type(MacLib) ~= "table" then
+    error("[Be a Snake Hub] MacLib UI failed to initialize: " .. tostring(MacLib), 0)
 end
 
 local State = {
@@ -274,6 +230,17 @@ end
 
 local function getSpecies()
     return LocalPlayer:GetAttribute("Species") or "Snake"
+end
+
+local function snapToStep(value, step, min, max)
+    local snapped = math.floor((value / step) + 0.5) * step
+    if min then
+        snapped = math.max(min, snapped)
+    end
+    if max then
+        snapped = math.min(max, snapped)
+    end
+    return snapped
 end
 
 local function getModelPos(inst)
@@ -547,7 +514,7 @@ local function findNearestCorpse(originPos, maxDist, ignore, speciesFilter)
             return
         end
         local d = (pos - originPos).Magnitude
-        if inst:GetAttribute("LastHitBy") == LocalPlayer.UserId and d <= 300 then
+        if tostring(inst:GetAttribute("LastHitBy")) == tostring(LocalPlayer.UserId) and d <= 300 then
             if not bestOwnDist or d < bestOwnDist then
                 bestOwn, bestOwnPos, bestOwnDist = inst, pos, d
             end
@@ -1066,236 +1033,221 @@ local function getTargetQuest()
     return nil
 end
 
--- Build Luna UI
-local Window = Luna:CreateWindow({
-    Name = "Be a Snake [NEW]",
-    Subtitle = "Limit Hub | Fixed | Ctrl = Toggle UI",
-    LoadingEnabled = false,
-    KeySystem = false,
+-- Build MacLib UI
+local Window = MacLib:Window({
+    Title = "Be a Snake [NEW]",
+    Subtitle = "Limit Hub | MacLib UI | Ctrl = Toggle UI",
+    Size = UDim2.fromOffset(868, 650),
+    DragStyle = 1,
+    DisabledWindowControls = {},
+    ShowUserInfo = true,
+    -- MacLib's own keybind is moved out of the way; the hub handles Ctrl itself
+    -- so it can respect the "Press Ctrl to Toggle UI" toggle.
+    Keybind = Enum.KeyCode.F15,
+    AcrylicBlur = true,
 })
 
--- Find the ScreenGui(s) Luna created for this build.
-local lunaGuis = {}
-do
-    local after = snapshotScreenGuis(nil)
-    for gui in pairs(after) do
-        if not existingGuis[gui] and gui.Parent and gui.Name == "Luna UI" then
-            table.insert(lunaGuis, gui)
-        end
-    end
-    if #lunaGuis == 0 then
-        for gui in pairs(after) do
-            if not existingGuis[gui] and gui.Parent then
-                -- Luna's root GUI exposes SmartWindow / Notifications / Drag.
-                -- Using structural markers avoids toggling unrelated game GUIs.
-                if gui:FindFirstChild("SmartWindow") or gui:FindFirstChild("Notifications") or gui:FindFirstChild("Drag") then
-                    table.insert(lunaGuis, gui)
-                end
-            end
-        end
-    end
+local function notify(title, description, lifetime)
+    pcall(function()
+        Window:Notify({
+            Title = title,
+            Description = description,
+            Lifetime = lifetime or 5,
+        })
+    end)
 end
 
+local uiUnloaded = false
+Window.onUnloaded(function()
+    uiUnloaded = true
+    if not destroyed then
+        STATE.flush()
+    end
+end)
+
+local TabGroup = Window:TabGroup()
 local Tabs = {
-    Farm = Window:CreateTab({ Name = "Auto Farm", Icon = "view_in_ar", ImageSource = "Material", ShowTitle = true }),
-    Combat = Window:CreateTab({ Name = "Combat & Auto", Icon = "gavel", ImageSource = "Material", ShowTitle = true }),
-    ESP = Window:CreateTab({ Name = "ESP", Icon = "pageview", ImageSource = "Material", ShowTitle = true }),
-    Movement = Window:CreateTab({ Name = "Movement", Icon = "location_searching", ImageSource = "Material", ShowTitle = true }),
-    Misc = Window:CreateTab({ Name = "Misc", Icon = "settings", ImageSource = "Material", ShowTitle = true }),
+    Farm = TabGroup:Tab({ Name = "Auto Farm", Image = "rbxassetid://6031079158" }),
+    Combat = TabGroup:Tab({ Name = "Combat & Auto", Image = "rbxassetid://6023565902" }),
+    ESP = TabGroup:Tab({ Name = "ESP", Image = "rbxassetid://6031216007" }),
+    Movement = TabGroup:Tab({ Name = "Movement", Image = "rbxassetid://6034996695" }),
+    Misc = TabGroup:Tab({ Name = "Misc", Image = "rbxassetid://6031280882" }),
 }
 
 -- Farm Tab
-Tabs.Farm:CreateSection("Auto Quest")
-local questStatusLabel = Tabs.Farm:CreateLabel({
+local farmQuestSection = Tabs.Farm:Section({ Side = "Left" })
+farmQuestSection:Header({ Text = "Auto Quest" })
+local questStatusLabel = farmQuestSection:Label({
     Text = "Target Quest: Waiting...",
-    Style = 2,
 })
-Tabs.Farm:CreateToggle({
+farmQuestSection:Toggle({
     Name = "Auto Do Target Quest",
-    Description = "Automatically completes your tracked/target quest",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.autoQuest = v end,
 })
-Tabs.Farm:CreateDropdown({
+farmQuestSection:Dropdown({
     Name = "Target Quest Mode",
-    Description = "Choose tracked quest or a specific quest slot",
+    Search = false,
+    Multi = false,
+    Required = false,
     Options = {"Tracked (Auto Fallback)", "Tracked Only", "Slot 1", "Slot 2", "Slot 3"},
-    CurrentOption = "Tracked (Auto Fallback)",
-    MultipleOptions = false,
+    Default = 1,
     Callback = function(opt)
-        State.questSlotMode = (type(opt) == "table" and opt[1]) or opt or "Tracked (Auto Fallback)"
+        if type(opt) == "table" then
+            opt = opt[1]
+        end
+        State.questSlotMode = opt or "Tracked (Auto Fallback)"
     end,
 })
 
-Tabs.Farm:CreateSection("Orb & Prey Farming")
-Tabs.Farm:CreateToggle({
+local farmPreySection = Tabs.Farm:Section({ Side = "Left" })
+farmPreySection:Header({ Text = "Orb & Prey Farming" })
+farmPreySection:Toggle({
     Name = "Auto Farm Orbs",
-    Description = "Collects free XP orbs (skips Robux Rainbow Orbs)",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.autoOrb = v end,
 })
-Tabs.Farm:CreateToggle({
+farmPreySection:Toggle({
     Name = "Auto Farm Breakables (Eggs)",
-    Description = "Moves to egg clutches/burrows and attacks them",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.autoBreakable = v end,
 })
-Tabs.Farm:CreateToggle({
+farmPreySection:Toggle({
     Name = "Auto Farm Prey (NPCs)",
-    Description = "Hunts NPC creatures in workspace.Mice",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.autoPrey = v end,
 })
-Tabs.Farm:CreateToggle({
+farmPreySection:Toggle({
     Name = "Auto Eat After Kill",
-    Description = "Walks onto killed prey and triggers eat prompts/remotes",
-    CurrentValue = true,
+    Default = true,
     Callback = function(v) State.autoEat = v end,
 })
-local eatStatusLabel = Tabs.Farm:CreateLabel({
+local eatStatusLabel = farmPreySection:Label({
     Text = "Eat status: idle",
-    Style = 1,
 })
-Tabs.Farm:CreateDropdown({
+farmPreySection:Dropdown({
     Name = "Farm Movement Mode",
-    Description = "Glide moves smoothly; Teleport snaps directly",
+    Search = false,
+    Multi = false,
+    Required = false,
     Options = {"Glide", "Teleport"},
-    CurrentOption = "Glide",
-    MultipleOptions = false,
+    Default = 1,
     Callback = function(opt)
-        State.farmMode = (type(opt) == "table" and opt[1]) or opt or "Glide"
+        if type(opt) == "table" then
+            opt = opt[1]
+        end
+        State.farmMode = opt or "Glide"
     end,
 })
-Tabs.Farm:CreateSlider({
+farmPreySection:Slider({
     Name = "Glide Speed",
-    Range = {20, 300},
-    Increment = 5,
-    CurrentValue = 95,
-    Callback = function(v) State.farmSpeed = v end,
+    Default = 95,
+    Minimum = 20,
+    Maximum = 300,
+    DisplayMethod = "Round",
+    Callback = function(v)
+        State.farmSpeed = snapToStep(v, 5, 20, 300)
+    end,
 })
 
-Tabs.Farm:CreateSection("Safe Mode")
-local safeStatusLabel = Tabs.Farm:CreateLabel({
+local farmSafeSection = Tabs.Farm:Section({ Side = "Right" })
+farmSafeSection:Header({ Text = "Safe Mode" })
+local safeStatusLabel = farmSafeSection:Label({
     Text = "Safe Mode: Off",
-    Style = 1,
 })
-Tabs.Farm:CreateToggle({
+farmSafeSection:Toggle({
     Name = "Safe Mode (Dodge Players & Low HP)",
-    Description = "Flees high when enemy players approach or HP drops low",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.safeMode = v end,
 })
-Tabs.Farm:CreateSlider({
+farmSafeSection:Slider({
     Name = "Enemy Dodge Distance",
-    Range = {40, 250},
-    Increment = 10,
-    CurrentValue = 100,
-    Callback = function(v) State.safeEnemyDist = v end,
+    Default = 100,
+    Minimum = 40,
+    Maximum = 250,
+    DisplayMethod = "Round",
+    Callback = function(v)
+        State.safeEnemyDist = snapToStep(v, 10, 40, 250)
+    end,
 })
-Tabs.Farm:CreateSlider({
+farmSafeSection:Slider({
     Name = "Low HP Retreat (%)",
-    Range = {10, 75},
-    Increment = 5,
-    CurrentValue = 35,
-    Callback = function(v) State.safeLowHpPct = v end,
+    Default = 35,
+    Minimum = 10,
+    Maximum = 75,
+    DisplayMethod = "Round",
+    Callback = function(v)
+        State.safeLowHpPct = snapToStep(v, 5, 10, 75)
+    end,
 })
 
 -- Combat & Auto Tab
-Tabs.Combat:CreateSection("Reach & NPC Protection")
-Tabs.Combat:CreateToggle({
+local combatReachSection = Tabs.Combat:Section({ Side = "Left" })
+combatReachSection:Header({ Text = "Reach & NPC Protection" })
+combatReachSection:Toggle({
     Name = "Increase Attack Reach",
-    Description = "Extends BiteReach / NibbleReach and Aura range",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v)
         State.reachEnabled = v
         applyReachPatch()
     end,
 })
-Tabs.Combat:CreateSlider({
+combatReachSection:Slider({
     Name = "Extra Reach (+Studs)",
-    Range = {0, 45},
-    Increment = 1,
-    CurrentValue = 18,
+    Default = 18,
+    Minimum = 0,
+    Maximum = 45,
+    DisplayMethod = "Round",
     Callback = function(v)
-        State.extraReach = v
+        State.extraReach = snapToStep(v, 1, 0, 45)
         applyReachPatch()
     end,
 })
-Tabs.Combat:CreateToggle({
+combatReachSection:Toggle({
     Name = "Anti-NPC Hit (Auto Evade)",
-    Description = "Keeps you above hostile NPCs so they cannot hit you while walking",
-    CurrentValue = true,
+    Default = true,
     Callback = function(v) State.antiNpcHit = v end,
 })
-Tabs.Combat:CreateToggle({
+combatReachSection:Toggle({
     Name = "NPC Safe Hover (Farm/Quest)",
-    Description = "Hovers safely above NPCs by their scale while attacking",
-    CurrentValue = true,
+    Default = true,
     Callback = function(v) State.npcSafeHover = v end,
 })
-Tabs.Combat:CreateToggle({
+combatReachSection:Toggle({
     Name = "Safe Blink-Strike (Small Snake Fix)",
-    Description = "Blinks in for 1 frame to hit giant NPCs when hover > reach",
-    CurrentValue = true,
+    Default = true,
     Callback = function(v) State.npcBlinkAttack = v end,
 })
-Tabs.Combat:CreateSlider({
+combatReachSection:Slider({
     Name = "Min Safe Hover Height",
-    Range = {8, 30},
-    Increment = 1,
-    CurrentValue = 14,
-    Callback = function(v) State.safeHoverHeight = v end,
+    Default = 14,
+    Minimum = 8,
+    Maximum = 30,
+    DisplayMethod = "Round",
+    Callback = function(v)
+        State.safeHoverHeight = snapToStep(v, 1, 8, 30)
+    end,
 })
 
-Tabs.Combat:CreateSection("Combat Aura")
-Tabs.Combat:CreateToggle({
-    Name = "Kill Aura / Auto Bite",
-    Description = "Automatically bites or nibbles targets within range",
-    CurrentValue = false,
-    Callback = function(v) State.killAura = v end,
-})
-Tabs.Combat:CreateToggle({
-    Name = "Aura Target Enemy Players",
-    Description = "Also attacks non-teammate players without spawn protection",
-    CurrentValue = false,
-    Callback = function(v) State.auraTargetPlayers = v end,
-})
-Tabs.Combat:CreateSlider({
-    Name = "Aura Range",
-    Range = {10, 60},
-    Increment = 1,
-    CurrentValue = 28,
-    Callback = function(v) State.auraRange = v end,
-})
-Tabs.Combat:CreateToggle({
-    Name = "Auto Pounce",
-    Description = "Uses Pounce on nearby targets off cooldown",
-    CurrentValue = false,
-    Callback = function(v) State.autoPounce = v end,
-})
-
-Tabs.Combat:CreateSection("Progression & Respawn")
-Tabs.Combat:CreateToggle({
+local combatProgressSection = Tabs.Combat:Section({ Side = "Left" })
+combatProgressSection:Header({ Text = "Progression & Respawn" })
+combatProgressSection:Toggle({
     Name = "Auto Evolve",
-    Description = "Automatically evolves when TreeReady is unlocked",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.autoEvolve = v end,
 })
-Tabs.Combat:CreateToggle({
+combatProgressSection:Toggle({
     Name = "Auto Claim Playtime",
-    Description = "Periodically claims ready playtime cash gifts",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.autoPlaytime = v end,
 })
-Tabs.Combat:CreateToggle({
+combatProgressSection:Toggle({
     Name = "Auto Play / Respawn",
-    Description = "Automatically spawns from title or death screen",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.autoRespawn = v end,
 })
-Tabs.Combat:CreateButton({
+combatProgressSection:Button({
     Name = "Play / Respawn Now",
-    Description = "Fires TitleScreen Play or RequestSpawn Respawn",
     Callback = function()
         if LocalPlayer:GetAttribute("OnTitle") then
             local titleScreen = getRemote("TitleScreen")
@@ -1311,10 +1263,38 @@ Tabs.Combat:CreateButton({
     end,
 })
 
-Tabs.Combat:CreateSection("Auto Card Select (Traits)")
-local traitStatusLabel = Tabs.Combat:CreateLabel({
+local combatAuraSection = Tabs.Combat:Section({ Side = "Right" })
+combatAuraSection:Header({ Text = "Combat Aura" })
+combatAuraSection:Toggle({
+    Name = "Kill Aura / Auto Bite",
+    Default = false,
+    Callback = function(v) State.killAura = v end,
+})
+combatAuraSection:Toggle({
+    Name = "Aura Target Enemy Players",
+    Default = false,
+    Callback = function(v) State.auraTargetPlayers = v end,
+})
+combatAuraSection:Slider({
+    Name = "Aura Range",
+    Default = 28,
+    Minimum = 10,
+    Maximum = 60,
+    DisplayMethod = "Round",
+    Callback = function(v)
+        State.auraRange = snapToStep(v, 1, 10, 60)
+    end,
+})
+combatAuraSection:Toggle({
+    Name = "Auto Pounce",
+    Default = false,
+    Callback = function(v) State.autoPounce = v end,
+})
+
+local combatTraitSection = Tabs.Combat:Section({ Side = "Right" })
+combatTraitSection:Header({ Text = "Auto Card Select (Traits)" })
+local traitStatusLabel = combatTraitSection:Label({
     Text = "Last Picked Card: None",
-    Style = 1,
 })
 local TRAIT_STAT_OPTIONS = {
     "XPGain",
@@ -1330,105 +1310,130 @@ local TRAIT_STAT_OPTIONS = {
     "Stamina",
     "SprintCost",
 }
-Tabs.Combat:CreateToggle({
+combatTraitSection:Toggle({
     Name = "Auto Card Select (Traits)",
-    Description = "Automatically picks the best offered trait card on level up",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.autoPickTrait = v end,
 })
-Tabs.Combat:CreateDropdown({
+combatTraitSection:Dropdown({
     Name = "Card Priority Mode",
-    Description = "How rarity vs preferred stat are ranked",
+    Search = false,
+    Multi = false,
+    Required = false,
     Options = {"Rarity > Stat Priority", "Stat Priority > Rarity", "Balanced Score"},
-    CurrentOption = "Rarity > Stat Priority",
-    MultipleOptions = false,
+    Default = 1,
     Callback = function(opt)
-        State.traitMode = (type(opt) == "table" and opt[1]) or opt or "Rarity > Stat Priority"
+        if type(opt) == "table" then
+            opt = opt[1]
+        end
+        State.traitMode = opt or "Rarity > Stat Priority"
     end,
 })
-Tabs.Combat:CreateDropdown({
+combatTraitSection:Dropdown({
     Name = "Priority #1 Stat",
+    Search = true,
+    Multi = false,
+    Required = false,
     Options = TRAIT_STAT_OPTIONS,
-    CurrentOption = "XPGain",
-    MultipleOptions = false,
+    Default = 1,
     Callback = function(opt)
-        State.traitPrio1 = (type(opt) == "table" and opt[1]) or opt or "XPGain"
+        if type(opt) == "table" then
+            opt = opt[1]
+        end
+        State.traitPrio1 = opt or "XPGain"
     end,
 })
-Tabs.Combat:CreateDropdown({
+combatTraitSection:Dropdown({
     Name = "Priority #2 Stat",
+    Search = true,
+    Multi = false,
+    Required = false,
     Options = TRAIT_STAT_OPTIONS,
-    CurrentOption = "Damage",
-    MultipleOptions = false,
+    Default = 2,
     Callback = function(opt)
-        State.traitPrio2 = (type(opt) == "table" and opt[1]) or opt or "Damage"
+        if type(opt) == "table" then
+            opt = opt[1]
+        end
+        State.traitPrio2 = opt or "Damage"
     end,
 })
-Tabs.Combat:CreateDropdown({
+combatTraitSection:Dropdown({
     Name = "Priority #3 Stat",
+    Search = true,
+    Multi = false,
+    Required = false,
     Options = TRAIT_STAT_OPTIONS,
-    CurrentOption = "AttackSpeed",
-    MultipleOptions = false,
+    Default = 3,
     Callback = function(opt)
-        State.traitPrio3 = (type(opt) == "table" and opt[1]) or opt or "AttackSpeed"
+        if type(opt) == "table" then
+            opt = opt[1]
+        end
+        State.traitPrio3 = opt or "AttackSpeed"
     end,
 })
-Tabs.Combat:CreateDropdown({
+combatTraitSection:Dropdown({
     Name = "Priority #4 Stat",
+    Search = true,
+    Multi = false,
+    Required = false,
     Options = TRAIT_STAT_OPTIONS,
-    CurrentOption = "Speed",
-    MultipleOptions = false,
+    Default = 5,
     Callback = function(opt)
-        State.traitPrio4 = (type(opt) == "table" and opt[1]) or opt or "Speed"
+        if type(opt) == "table" then
+            opt = opt[1]
+        end
+        State.traitPrio4 = opt or "Speed"
     end,
 })
-Tabs.Combat:CreateToggle({
+combatTraitSection:Toggle({
     Name = "Avoid Negative Catch Cards",
-    Description = "Prefers clean trait cards without a downside when available",
-    CurrentValue = true,
+    Default = true,
     Callback = function(v) State.avoidCatchTraits = v end,
 })
 
 -- ESP Tab
-Tabs.ESP:CreateSection("Visual Overlays")
-Tabs.ESP:CreateToggle({
+local espPlayersSection = Tabs.ESP:Section({ Side = "Left" })
+espPlayersSection:Header({ Text = "Player & Rainbow Orbs" })
+espPlayersSection:Toggle({
     Name = "Player ESP",
-    Description = "Shows players, HP, animal/level, and distance",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.espPlayers = v end,
 })
-Tabs.ESP:CreateToggle({
+espPlayersSection:Toggle({
     Name = "Rainbow Orb ESP (Robux)",
-    Description = "Highlights paid Robux RainbowOrbs (+30 Levels) on map",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.espRainbow = v end,
 })
-Tabs.ESP:CreateToggle({
+
+local espWorldSection = Tabs.ESP:Section({ Side = "Right" })
+espWorldSection:Header({ Text = "Breakables & Prey" })
+espWorldSection:Toggle({
     Name = "Breakables / Eggs ESP",
-    Description = "Highlights egg clutches with remaining HP",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.espBreakables = v end,
 })
-Tabs.ESP:CreateToggle({
+espWorldSection:Toggle({
     Name = "NPC / Prey ESP",
-    Description = "Highlights wild NPCs within ESP max distance",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.espPrey = v end,
 })
-Tabs.ESP:CreateSlider({
+espWorldSection:Slider({
     Name = "ESP Max Distance",
-    Range = {100, 2000},
-    Increment = 50,
-    CurrentValue = 800,
-    Callback = function(v) State.espMaxDist = v end,
+    Default = 800,
+    Minimum = 100,
+    Maximum = 2000,
+    DisplayMethod = "Round",
+    Callback = function(v)
+        State.espMaxDist = snapToStep(v, 50, 100, 2000)
+    end,
 })
 
 -- Movement Tab
-Tabs.Movement:CreateSection("Speed & Stamina")
-Tabs.Movement:CreateToggle({
+local moveSpeedSection = Tabs.Movement:Section({ Side = "Left" })
+moveSpeedSection:Header({ Text = "Speed & Stamina" })
+moveSpeedSection:Toggle({
     Name = "Custom WalkSpeed",
-    Description = "Overrides SnakeClient / RatControls speed limits",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v)
         State.speedEnabled = v
         if not v then
@@ -1440,23 +1445,24 @@ Tabs.Movement:CreateToggle({
         end
     end,
 })
-Tabs.Movement:CreateSlider({
+moveSpeedSection:Slider({
     Name = "WalkSpeed",
-    Range = {16, 200},
-    Increment = 2,
-    CurrentValue = 55,
-    Callback = function(v) State.walkSpeed = v end,
+    Default = 55,
+    Minimum = 16,
+    Maximum = 200,
+    DisplayMethod = "Round",
+    Callback = function(v)
+        State.walkSpeed = snapToStep(v, 2, 16, 200)
+    end,
 })
-Tabs.Movement:CreateToggle({
+moveSpeedSection:Toggle({
     Name = "Infinite Stamina (Client)",
-    Description = "Prevents client exhaustion and maintains full stamina bar",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.infStamina = v end,
 })
 
-Tabs.Movement:CreateSection("Flight, NoClip & Jump")
-local updatingFlyUI = false
-local flyToggle
+local moveFlySection = Tabs.Movement:Section({ Side = "Right" })
+moveFlySection:Header({ Text = "Flight, NoClip & Jump" })
 local function setFly(val)
     State.flyEnabled = val
     if not val then
@@ -1466,38 +1472,41 @@ local function setFly(val)
         end
     end
 end
-flyToggle = Tabs.Movement:CreateToggle({
+local flyToggle = moveFlySection:Toggle({
     Name = "Fly",
-    Description = "Free flight (Space = Up, Q / C = Down)",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v)
-        if updatingFlyUI then return end
         setFly(v)
     end,
 })
-Tabs.Movement:CreateBind({
+moveFlySection:Keybind({
     Name = "Fly Keybind",
-    Description = "Toggle Fly on keypress",
-    CurrentBind = "F",
-    HoldToInteract = false,
+    Default = Enum.KeyCode.F,
     Callback = function()
-        local nextVal = not State.flyEnabled
-        setFly(nextVal)
-        updatingFlyUI = true
-        pcall(function() flyToggle:Set({ CurrentValue = nextVal }) end)
-        updatingFlyUI = false
+        -- MacLib does not disconnect keybind signals on Unload, so guard
+        -- against toggling a destroyed UI / re-enabling fly after cleanup.
+        if destroyed then
+            return
+        end
+        -- MacLib fires binds even while a TextBox is focused; don't steal
+        -- keystrokes from dropdown search boxes.
+        if UserInputService:GetFocusedTextBox() then
+            return
+        end
+        flyToggle:UpdateState(not State.flyEnabled)
     end,
 })
-Tabs.Movement:CreateSlider({
+moveFlySection:Slider({
     Name = "Fly Speed",
-    Range = {20, 250},
-    Increment = 5,
-    CurrentValue = 75,
-    Callback = function(v) State.flySpeed = v end,
+    Default = 75,
+    Minimum = 20,
+    Maximum = 250,
+    DisplayMethod = "Round",
+    Callback = function(v)
+        State.flySpeed = snapToStep(v, 5, 20, 250)
+    end,
 })
 
-local updatingNoclipUI = false
-local noclipToggle
 local function restoreNoclip()
     for part, orig in pairs(noclipSaved) do
         if part and part.Parent then
@@ -1512,50 +1521,46 @@ local function setNoclip(val)
         restoreNoclip()
     end
 end
-noclipToggle = Tabs.Movement:CreateToggle({
+local noclipToggle = moveFlySection:Toggle({
     Name = "NoClip",
-    Description = "Walk through terrain obstacles and walls",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v)
-        if updatingNoclipUI then return end
         setNoclip(v)
     end,
 })
-Tabs.Movement:CreateBind({
+moveFlySection:Keybind({
     Name = "NoClip Keybind",
-    Description = "Toggle NoClip on keypress",
-    CurrentBind = "N",
-    HoldToInteract = false,
+    Default = Enum.KeyCode.N,
     Callback = function()
-        local nextVal = not State.noclipEnabled
-        setNoclip(nextVal)
-        updatingNoclipUI = true
-        pcall(function() noclipToggle:Set({ CurrentValue = nextVal }) end)
-        updatingNoclipUI = false
+        if destroyed then
+            return
+        end
+        if UserInputService:GetFocusedTextBox() then
+            return
+        end
+        noclipToggle:UpdateState(not State.noclipEnabled)
     end,
 })
-Tabs.Movement:CreateToggle({
+moveFlySection:Toggle({
     Name = "Infinite Jump",
-    Description = "Allows jumping repeatedly in mid-air",
-    CurrentValue = false,
+    Default = false,
     Callback = function(v) State.infJump = v end,
 })
 
 -- Misc Tab
-Tabs.Misc:CreateSection("UI & Utilities")
-Tabs.Misc:CreateToggle({
+local miscUtilSection = Tabs.Misc:Section({ Side = "Left" })
+miscUtilSection:Header({ Text = "UI & Utilities" })
+miscUtilSection:Toggle({
     Name = "Press Ctrl to Toggle UI",
-    Description = "Press Left Ctrl or Right Ctrl to hide/show this menu",
-    CurrentValue = true,
+    Default = true,
     Callback = function(v) State.ctrlToggleUI = v end,
 })
-Tabs.Misc:CreateButton({
+miscUtilSection:Button({
     Name = "Teleport to Nearest Rainbow Orb",
-    Description = "Instantly moves to the closest RainbowOrb",
     Callback = function()
         local _, root = getCharParts()
         if not root then
-            Luna:Notification({ Title = "Not Spawned", Content = "Spawn into the game first.", Icon = "warning", ImageSource = "Material" })
+            notify("Not Spawned", "Spawn into the game first.")
             return
         end
         local inst, pos = findNearestInFolder("RainbowOrbs", root.Position, nil, true)
@@ -1563,19 +1568,17 @@ Tabs.Misc:CreateButton({
             root.AssemblyLinearVelocity = Vector3.zero
             root.CFrame = CFrame.new(pos + Vector3.new(0, 1.5, 0))
         else
-            Luna:Notification({ Title = "None Found", Content = "No RainbowOrb available right now.", Icon = "info", ImageSource = "Material" })
+            notify("None Found", "No RainbowOrb available right now.")
         end
     end,
 })
-Tabs.Misc:CreateToggle({
+miscUtilSection:Toggle({
     Name = "Anti-AFK",
-    Description = "Prevents idle kick after 20 minutes",
-    CurrentValue = true,
+    Default = true,
     Callback = function(v) State.antiAfk = v end,
 })
-Tabs.Misc:CreateButton({
+miscUtilSection:Button({
     Name = "Print Eat Diagnostics",
-    Description = "Prints GameRemotes + nearby corpses/prompts to console (F9)",
     Callback = function()
         print("===== BE A SNAKE HUB / EAT DIAGNOSTICS =====")
         print("[GameRemotes]")
@@ -1668,25 +1671,26 @@ Tabs.Misc:CreateButton({
             end
         end
         print("===== END DIAGNOSTICS =====")
-        pcall(function()
-            Luna:Notification({
-                Title = "Diagnostics Printed",
-                Content = "Open the console (F9) and copy the output.",
-                Icon = "info",
-                ImageSource = "Material",
-            })
-        end)
+        notify("Diagnostics Printed", "Open the console (F9) and copy the output.")
     end,
 })
-Tabs.Misc:CreateButton({
+miscUtilSection:Button({
     Name = "Unload Script",
-    Description = "Stops all loops, removes ESP drawings, and closes UI",
     Callback = function()
         STATE.flush()
     end,
 })
 
--- Ctrl Key Toggle for Luna UI
+local miscInfoSection = Tabs.Misc:Section({ Side = "Right" })
+miscInfoSection:Header({ Text = "Controls & Info" })
+miscInfoSection:Label({ Text = "Ctrl — show / hide this menu" })
+miscInfoSection:Label({ Text = "F — toggle Fly" })
+miscInfoSection:Label({ Text = "N — toggle NoClip" })
+miscInfoSection:SubLabel({ Text = "MacLib UI • pinned release 9.Maclib (1.2.6)" })
+miscInfoSection:SubLabel({ Text = "Tip: Glide speed 90–120 works well for quest farming." })
+
+-- Ctrl Key Toggle for MacLib UI (MacLib's own keybind is parked on F15 so it
+-- does not double-toggle the window).
 STATE.connect(UserInputService.InputBegan, function(input)
     if destroyed or not State.ctrlToggleUI then
         return
@@ -1697,20 +1701,7 @@ STATE.connect(UserInputService.InputBegan, function(input)
     if UserInputService:GetFocusedTextBox() then
         return
     end
-    local targetEnabled = nil
-    for _, gui in ipairs(lunaGuis) do
-        if gui and gui.Parent then
-            targetEnabled = not gui.Enabled
-            break
-        end
-    end
-    if targetEnabled ~= nil then
-        for _, gui in ipairs(lunaGuis) do
-            if gui and gui.Parent then
-                gui.Enabled = targetEnabled
-            end
-        end
-    end
+    Window:SetState(not Window:GetState())
 end)
 
 -- Auto Card Select Priority (TraitOffer -> PickTrait)
@@ -1822,7 +1813,7 @@ if traitOfferRemote then
                 pickRemote:FireServer(bestIdx)
                 if bestInfo then
                     pcall(function()
-                        traitStatusLabel:Set(string.format("Last Picked: %s (%s)", bestInfo.name, bestInfo.rarityName))
+                        traitStatusLabel:UpdateName(string.format("Last Picked: %s (%s)", bestInfo.name, bestInfo.rarityName))
                     end)
                 end
             end
@@ -2284,30 +2275,30 @@ task.spawn(function()
             lastStatusUpdate = now
             if activeQuest then
                 pcall(function()
-                    questStatusLabel:Set(string.format("Target (#%d): %s (%s)", activeQuest.slot, activeQuest.text, activeQuest.progress))
+                    questStatusLabel:UpdateName(string.format("Target (#%d): %s (%s)", activeQuest.slot, activeQuest.text, activeQuest.progress))
                 end)
             else
-                pcall(function() questStatusLabel:Set("Target Quest: None / All Done") end)
+                pcall(function() questStatusLabel:UpdateName("Target Quest: None / All Done") end)
             end
 
             pcall(function()
                 if not State.autoEat then
-                    eatStatusLabel:Set("Eat status: OFF")
+                    eatStatusLabel:UpdateName("Eat status: OFF")
                 elseif pendingCorpse and pendingCorpse.Parent then
                     local corpseHum = pendingCorpse:FindFirstChildOfClass("Humanoid")
                     local hpText = corpseHum and string.format("%.0f HP", corpseHum.Health) or "corpse"
-                    eatStatusLabel:Set("Eat status: EATING " .. pendingCorpse.Name .. " (" .. hpText .. ")")
+                    eatStatusLabel:UpdateName("Eat status: EATING " .. pendingCorpse.Name .. " (" .. hpText .. ")")
                 elseif State.autoPrey or (State.autoQuest and activeQuest and activeQuest.qType == "Prey") then
-                    eatStatusLabel:Set("Eat status: looking for prey/corpse")
+                    eatStatusLabel:UpdateName("Eat status: looking for prey/corpse")
                 else
-                    eatStatusLabel:Set("Eat status: idle (no prey mode)")
+                    eatStatusLabel:UpdateName("Eat status: idle (no prey mode)")
                 end
             end)
 
             if not State.safeMode then
-                pcall(function() safeStatusLabel:Set("Safe Mode: Off") end)
+                pcall(function() safeStatusLabel:UpdateName("Safe Mode: Off") end)
             else
-                pcall(function() safeStatusLabel:Set("Safe Mode: " .. statusText) end)
+                pcall(function() safeStatusLabel:UpdateName("Safe Mode: " .. statusText) end)
             end
         end
 
@@ -2557,7 +2548,9 @@ task.spawn(function()
                 end
             end
 
-            if State.autoEvolve and (LocalPlayer:GetAttribute("TreeReady") or 0) == 1 and now - lastEvolve >= 2 then
+            local treeReady = LocalPlayer:GetAttribute("TreeReady")
+            local isTreeReady = treeReady == true or treeReady == 1 or treeReady == "1" or treeReady == "true"
+            if State.autoEvolve and isTreeReady and now - lastEvolve >= 2 then
                 lastEvolve = now
                 local evolve = getRemote("Evolve")
                 if evolve then
@@ -2604,6 +2597,13 @@ STATE.onCleanup(function()
     setFly(false)
     setNoclip(false)
     pcall(function() RunService:UnbindFromRenderStep("BAS_MoveOverride") end)
+    pcall(function()
+        local _, _, hum = getCharParts()
+        if hum and savedWalkSpeed then
+            hum.WalkSpeed = savedWalkSpeed
+        end
+        savedWalkSpeed = nil
+    end)
     for _, entry in pairs(espCache) do
         pcall(function()
             if entry.gui then
@@ -2617,7 +2617,9 @@ STATE.onCleanup(function()
         espContainer = nil
     end
     table.clear(noclipSaved)
-    pcall(function() Luna:Destroy() end)
+    if not uiUnloaded then
+        pcall(function() Window:Unload() end)
+    end
 end)
 
 getgenv().BAS_Unload = function()
@@ -2633,10 +2635,8 @@ getgenv().BAS_Hub = {
     tryEatCorpse = tryEatCorpse,
 }
 
-Luna:Notification({
-    Title = "Be a Snake Hub Updated",
-    Content = "Fixed build: Auto Quest eats kills, Auto Eat, and BillboardGui ESP.",
-    Icon = "check_circle",
-    ImageSource = "Material",
-})
-print("BE_A_SNAKE_HUB_FIXED_LOADED")
+notify("Be a Snake Hub Updated", "MacLib build: Auto Quest eats kills, Auto Eat, and BillboardGui ESP.")
+
+Tabs.Farm:Select()
+
+print("BE_A_SNAKE_HUB_MACLIB_LOADED")
