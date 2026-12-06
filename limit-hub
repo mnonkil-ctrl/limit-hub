@@ -1069,7 +1069,7 @@ end
 -- Build Luna UI
 local Window = Luna:CreateWindow({
     Name = "Be a Snake [NEW]",
-    Subtitle = "Real MCP Hub | Fixed | Ctrl = Toggle UI",
+    Subtitle = "Limit Hub | Fixed | Ctrl = Toggle UI",
     LoadingEnabled = false,
     KeySystem = false,
 })
