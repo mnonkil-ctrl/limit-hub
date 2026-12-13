@@ -1,0 +1,1571 @@
+--[[
+    Eagle Nation - Auto Feeding Horse Job (Underground / MacLib UI)
+    FIXED BUILD
+
+    What was fixed:
+      * The script used STATE.alive / STATE.connect / STATE.onCleanup but never
+        defined STATE. That crashed the whole chunk before the UI keybind and
+        the farm loop were ever connected.
+      * MacLib is pinned to the release this UI code was written against.
+      * The window is moved to PlayerGui when the executor parks it in
+        CoreGui.RobloxGui (where ScreenGuis do not render on this executor).
+      * MacLib's own keybind is set to F15 (dummy). Previously the toggle key was
+        bound twice (MacLib + custom handler), so it toggled twice = no change.
+        The hub now defaults to RightShift for opening/closing the UI.
+      * Closing the window via its X, or pressing Unload, now stops the loops,
+        restores the character and disconnects every signal.
+      * Teleport now always has a CFrame fallback (the old version only worked
+        if the FastTravelVehicle remote existed and accepted a string).
+      * Raycasts ignore other players' characters, so their avatars are never
+        mistaken for the floor.
+      * Prompts are found recursively (hay / delivery prompts may be nested).
+      * If a "Presence check / I'm here" prompt pops up during Auto Feed, the
+        loop answers it before anything else, using the same underground glide
+        + prompt-hold the hay/feed steps use, then resumes the job. Text is read
+        from ObjectText/ActionText, and a ScreenGui version of the card is
+        clicked as a fallback.
+      * Turning off both "Auto Feed" and "Always Underground" restores you to
+        the surface instead of leaving you frozen underground.
+      * Restoring / idle depth uses a ray from above the surface, so depth 14
+        no longer leaves the character stuck under the map.
+
+    Use with an executor that supports gethui/loadstring. This is a third-party
+    game script; use it at your own risk.
+]]
+
+-- Unload a previous instance of this build, if any.
+pcall(function()
+    local prev = getgenv and getgenv().EN_HorseFeed_Unload
+    if type(prev) == "function" then
+        prev()
+    end
+end)
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+local StarterGui = game:GetService("StarterGui")
+
+local LocalPlayer = Players.LocalPlayer
+local RANCH_POS = Vector3.new(13376.2, 146.4, 2990.1)
+
+local function coreNotify(title, text, duration)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = title,
+            Text = text,
+            Duration = duration or 6,
+        })
+    end)
+end
+
+-- Pinned MacLib build. "latest" can change its API under us.
+local MACLIB_URL = "https://github.com/biggaboy212/Maclib/releases/download/9.Maclib/maclib.txt"
+
+local macLibOk, MacLib = pcall(function()
+    local source = game:HttpGet(MACLIB_URL)
+    assert(type(source) == "string" and #source > 0, "empty MacLib download")
+    assert(type(loadstring) == "function", "loadstring unavailable")
+    local chunk, compileError = loadstring(source)
+    assert(chunk, compileError)
+    return chunk()
+end)
+
+if not macLibOk or type(MacLib) ~= "table" then
+    coreNotify("Eagle Nation Hub", "MacLib failed to load. Check your executor / connection.", 10)
+    error("[Eagle Nation Hub] MacLib load failed: " .. tostring(MacLib), 0)
+end
+
+local State = {
+    autoFeed = false,
+    alwaysUnderground = true,
+    undergroundDepth = 7.5,
+    glideSpeed = 48,
+    undergroundWalkSpeed = 28,
+    extraHoldPad = 0.30,
+    antiAfk = true,
+    uiToggleKey = Enum.KeyCode.RightShift,
+}
+
+local destroyed = false
+
+-- Lifecycle helper that the original build was missing. It collects every
+-- connection so Unload can disconnect all of them.
+local STATE = {
+    _connections = {},
+    _cleanupFns = {},
+    _flushed = false,
+}
+
+function STATE.connect(signal, fn)
+    if destroyed then
+        return nil
+    end
+    local connection = signal:Connect(fn)
+    table.insert(STATE._connections, connection)
+    return connection
+end
+
+function STATE.alive()
+    return not destroyed
+end
+
+function STATE.onCleanup(fn)
+    table.insert(STATE._cleanupFns, fn)
+end
+
+function STATE.flush()
+    if STATE._flushed then
+        return
+    end
+    STATE._flushed = true
+    destroyed = true
+
+    for _, fn in ipairs(STATE._cleanupFns) do
+        pcall(fn)
+    end
+    table.clear(STATE._cleanupFns)
+
+    for _, connection in ipairs(STATE._connections) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+    end
+    table.clear(STATE._connections)
+end
+
+local farmActiveOverrideCF = nil
+local idleUndergroundPos = nil
+local teleportLockUntil = 0
+local currentStatus = "Idle (Underground)"
+local sessionDeliveries = 0
+local savedCamType = nil
+
+local function getCharParts()
+    local char = LocalPlayer.Character
+    if not char or not char.Parent then
+        return nil, nil, nil
+    end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 then
+        return nil, nil, nil
+    end
+    return char, root, hum
+end
+
+-- Cast down onto the real floor. Excludes every player character so another
+-- player standing on the ranch is never returned as "ground".
+local function getGroundY(xzPos, ceilingY, ignoreInst)
+    local char = LocalPlayer.Character
+    local exclude = {}
+    if char then
+        table.insert(exclude, char)
+    end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local c = plr.Character
+        if c and c ~= char then
+            table.insert(exclude, c)
+        end
+    end
+    if ignoreInst then
+        table.insert(exclude, ignoreInst)
+    end
+    for _, fName in ipairs({ "RancherJob", "ActiveDeliveries", "PackageSites", "NPCs" }) do
+        local f = workspace:FindFirstChild(fName)
+        if f then
+            table.insert(exclude, f)
+        end
+    end
+
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = exclude
+
+    -- Near the ranch the roofs sit at ~171+, the real floor is ~145.9.
+    -- Keep the ray below the roofs so we never snap onto a barn roof.
+    local isNearRanch = (Vector2.new(xzPos.X - RANCH_POS.X, xzPos.Z - RANCH_POS.Z).Magnitude < 350)
+    local startY = ceilingY or (isNearRanch and 155.0 or (xzPos.Y + 12))
+    if isNearRanch and startY > 156 then
+        startY = 155.0
+    end
+
+    local origin = Vector3.new(xzPos.X, startY, xzPos.Z)
+    local hit = workspace:Raycast(origin, Vector3.new(0, -100, 0), rp)
+    if hit then
+        return hit.Position.Y
+    end
+    return isNearRanch and 145.9 or xzPos.Y
+end
+
+-- Ray from above the character. Used when the character is already deep
+-- underground, where a ray starting 12 studs above it would start below the
+-- floor and miss.
+local function getGroundYFromAbove(pos, lift)
+    lift = lift or 18
+    local startY = pos.Y + lift
+    return getGroundY(Vector3.new(pos.X, startY, pos.Z), startY)
+end
+
+local function restoreToSurface()
+    farmActiveOverrideCF = nil
+    idleUndergroundPos = nil
+    teleportLockUntil = 0
+
+    local cam = workspace.CurrentCamera
+    if cam and savedCamType then
+        cam.CameraType = savedCamType
+        savedCamType = nil
+    elseif cam and cam.CameraType == Enum.CameraType.Scriptable then
+        cam.CameraType = Enum.CameraType.Custom
+    end
+
+    local char, root, hum = getCharParts()
+    if not char or not root or not hum then
+        return
+    end
+
+    local gy = getGroundYFromAbove(root.Position, State.undergroundDepth + 2)
+    hum.PlatformStand = false
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("BasePart") then
+            pcall(function()
+                d.CanCollide = (d.Name ~= "HumanoidRootPart")
+            end)
+        end
+    end
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+    root.CFrame = CFrame.new(root.Position.X, math.max(root.Position.Y, gy + 3.5), root.Position.Z)
+end
+
+local function updateActiveMode()
+    if destroyed then
+        return
+    end
+    if not (State.autoFeed or State.alwaysUnderground) then
+        restoreToSurface()
+        currentStatus = "Surface (Visible)"
+    elseif not State.autoFeed then
+        idleUndergroundPos = nil
+        currentStatus = "Idle (Underground)"
+    end
+end
+
+local TELEPORT_FALLBACKS = {
+    TeleportRanch = RANCH_POS,
+}
+
+local function resolveTeleportTarget(pointName)
+    local tpFolder = workspace:FindFirstChild("TeleportPoints")
+    local tpModel = tpFolder and tpFolder:FindFirstChild(pointName)
+    if tpModel then
+        if tpModel:IsA("Model") then
+            local ok, pivot = pcall(function()
+                return tpModel:GetPivot().Position
+            end)
+            if ok and pivot then
+                return pivot
+            end
+        elseif tpModel:IsA("BasePart") then
+            return tpModel.Position
+        end
+    end
+    return TELEPORT_FALLBACKS[pointName]
+end
+
+-- Fire the game's fast-travel remote when it exists, then guarantee arrival
+-- with a CFrame teleport. The ranch is the important one for this job.
+local function teleportToPoint(pointName)
+    if destroyed then
+        return false
+    end
+
+    local target = resolveTeleportTarget(pointName)
+
+    local teleportedEvent = ReplicatedStorage:FindFirstChild("PlayerTeleported")
+    if teleportedEvent then
+        pcall(function()
+            teleportedEvent:FireServer()
+        end)
+    end
+
+    if target then
+        pcall(function()
+            LocalPlayer:RequestStreamAroundAsync(target, 5)
+        end)
+    end
+
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    local fastTravel = events and events:FindFirstChild("FastTravelVehicle")
+    if fastTravel then
+        pcall(function()
+            fastTravel:FireServer(pointName)
+        end)
+    end
+
+    if destroyed then
+        return false
+    end
+    if not target then
+        return fastTravel ~= nil
+    end
+
+    local _, root, hum = getCharParts()
+    if not root then
+        return false
+    end
+
+    farmActiveOverrideCF = nil
+    teleportLockUntil = os.clock() + 4.0
+    if hum then
+        pcall(function()
+            hum.Sit = false
+        end)
+    end
+
+    local start = root.Position
+    local dist = (target - start).Magnitude
+    if dist <= 45 then
+        root.CFrame = CFrame.new(target + Vector3.new(0, 6, 0))
+        task.wait(0.4)
+    else
+        -- Go up, across, then down. This is the same pattern the working
+        -- Auto Mine script uses to cross the canyon.
+        local top = math.max(start.Y, target.Y) + 70
+        root.CFrame = CFrame.new(start.X, top, start.Z)
+        task.wait(0.2)
+        root.CFrame = CFrame.new(target.X, top, target.Z)
+        task.wait(0.25)
+        root.CFrame = CFrame.new(target.X, target.Y + 6, target.Z)
+        task.wait(0.45)
+    end
+
+    if destroyed then
+        return false
+    end
+
+    local _, root2 = getCharParts()
+    if root2 and (State.alwaysUnderground or State.autoFeed) then
+        local gy = getGroundYFromAbove(Vector3.new(target.X, target.Y + 6, target.Z), 8)
+        local deep = Vector3.new(target.X, gy - State.undergroundDepth, target.Z)
+        idleUndergroundPos = deep
+        root2.CFrame = CFrame.new(deep) * CFrame.Angles(math.rad(90), 0, 0)
+    end
+
+    teleportLockUntil = 0
+    return true
+end
+
+local function getPromptPos(prompt)
+    local p = prompt and prompt.Parent
+    if not p then
+        return nil
+    end
+    if p:IsA("BasePart") then
+        return p.Position
+    end
+    if p:IsA("Attachment") then
+        return p.WorldPosition
+    end
+    if p:IsA("Model") then
+        return p:GetPivot().Position
+    end
+    return nil
+end
+
+local function getPromptIgnore(prompt)
+    local p = prompt and prompt.Parent
+    if p and p:IsA("Attachment") then
+        p = p.Parent
+    end
+    return p
+end
+
+local function findProximityPrompt(inst)
+    if not inst then
+        return nil
+    end
+    if inst:IsA("ProximityPrompt") then
+        return inst
+    end
+    return inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+end
+
+-- Some job folders live directly under Workspace, others under RancherJob.
+local function findGameFolder(name)
+    local direct = workspace:FindFirstChild(name)
+    if direct then
+        return direct
+    end
+    local rancher = workspace:FindFirstChild("RancherJob")
+    if rancher then
+        return rancher:FindFirstChild(name, true)
+    end
+    return nil
+end
+
+local function findHaySite()
+    local packageSites = findGameFolder("PackageSites")
+    local hay = packageSites and packageSites:FindFirstChild("GatherPackageHay", true)
+    if not hay then
+        local rancher = workspace:FindFirstChild("RancherJob")
+        hay = rancher and rancher:FindFirstChild("GatherPackageHay", true)
+    end
+    return hay
+end
+
+local function findDelivery(deliveryName)
+    local folder = findGameFolder("ActiveDeliveries")
+    if not folder then
+        return nil, nil
+    end
+    local delivery = folder:FindFirstChild(deliveryName) or folder:FindFirstChild(deliveryName, true)
+    return delivery, folder
+end
+
+local function equipWheatIfNeeded()
+    local char = LocalPlayer.Character
+    if not char then
+        return false
+    end
+    if char:FindFirstChild("Wheat") then
+        return true
+    end
+    local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+    local wheat = bp and bp:FindFirstChild("Wheat")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if wheat and wheat:IsA("Tool") and hum then
+        pcall(function()
+            hum:EquipTool(wheat)
+        end)
+        task.wait(0.15)
+    end
+    return char:FindFirstChild("Wheat") ~= nil
+end
+
+local function waitForWheat(timeout)
+    local deadline = os.clock() + (timeout or 2)
+    while STATE.alive() and not destroyed and State.autoFeed do
+        local char = LocalPlayer.Character
+        if char and char:FindFirstChild("Wheat") then
+            return true
+        end
+        local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+        if bp and bp:FindFirstChild("Wheat") then
+            return equipWheatIfNeeded()
+        end
+        if os.clock() >= deadline then
+            return false
+        end
+        task.wait(0.1)
+    end
+    return false
+end
+
+-- Smoothly glide to a destination while keeping farmActiveOverrideCF set,
+-- so the Heartbeat lock and the glide never fight each other.
+local function glideUndergroundTo(destPos, activeCheckFn)
+    activeCheckFn = activeCheckFn or function()
+        return true
+    end
+
+    local _, root = getCharParts()
+    if not root then
+        return false
+    end
+    local curPos = (farmActiveOverrideCF and farmActiveOverrideCF.Position) or root.Position
+    local lastT = os.clock()
+
+    while STATE.alive() and not destroyed and activeCheckFn() do
+        local _, liveRoot = getCharParts()
+        if not liveRoot then
+            return false
+        end
+
+        local now = os.clock()
+        local dt = math.clamp(now - lastT, 0.005, 0.08)
+        lastT = now
+
+        local delta = destPos - curPos
+        local rem = delta.Magnitude
+        if rem <= 1.2 then
+            curPos = destPos
+            farmActiveOverrideCF = CFrame.new(curPos) * CFrame.Angles(math.rad(90), 0, 0)
+            return true
+        end
+
+        local step = math.min(rem, State.glideSpeed * dt)
+        curPos = curPos + delta.Unit * step
+        farmActiveOverrideCF = CFrame.new(curPos) * CFrame.Angles(math.rad(90), 0, 0)
+        RunService.Heartbeat:Wait()
+    end
+    return false
+end
+
+-- Hold a ProximityPrompt while staying flat just under the floor, within the
+-- prompt's MaxActivationDistance. The camera is scriptable for the hold.
+local function holdPromptUnderground(prompt, activeCheckFn)
+    if not prompt or not prompt.Parent then
+        return false
+    end
+    local pPos = getPromptPos(prompt)
+    if not pPos then
+        return false
+    end
+
+    local activation = tonumber(prompt.MaxActivationDistance) or 10
+    -- Stay 0.55 studs inside the prompt range, no more than 6 studs down.
+    local maxOffset = math.clamp(activation - 0.55, 1.0, 6.0)
+    local gy = getGroundY(pPos, pPos.Y + 0.5, getPromptIgnore(prompt))
+    local safeY = math.clamp(pPos.Y - maxOffset, gy - 4.0, gy - 1.35)
+
+    -- Glide underground from deep travel depth up into prompt reach.
+    if not glideUndergroundTo(Vector3.new(pPos.X, safeY, pPos.Z), activeCheckFn) then
+        return false
+    end
+    if destroyed or not activeCheckFn() or not prompt.Parent then
+        return false
+    end
+
+    local cam = workspace.CurrentCamera
+    if cam then
+        savedCamType = savedCamType or cam.CameraType
+        cam.CameraType = Enum.CameraType.Scriptable
+        cam.CFrame = CFrame.lookAt(Vector3.new(pPos.X, safeY - 1.0, pPos.Z - 2.0), pPos)
+    end
+
+    local triggered = false
+    local triggerConnection = prompt.Triggered:Connect(function()
+        triggered = true
+    end)
+
+    task.wait(0.25)
+    if not destroyed and activeCheckFn() and prompt.Parent then
+        prompt:InputHoldBegin()
+        local waitEnd = os.clock() + (prompt.HoldDuration or 1.5) + State.extraHoldPad
+        while os.clock() < waitEnd and not triggered and not destroyed and activeCheckFn() and prompt.Parent do
+            task.wait(0.05)
+        end
+        pcall(function()
+            prompt:InputHoldEnd()
+        end)
+        task.wait(0.25)
+    end
+
+    triggerConnection:Disconnect()
+    if cam and savedCamType then
+        cam.CameraType = savedCamType
+        savedCamType = nil
+    end
+
+    -- Sink back to travel depth after the hold.
+    glideUndergroundTo(Vector3.new(pPos.X, gy - State.undergroundDepth, pPos.Z), activeCheckFn)
+    return triggered
+end
+
+--// Presence check ----------------------------------------------------------
+-- Servers periodically pop a "Presence check / I'm here" ProximityPrompt while
+-- a job is active. It has to be answered before the auto loop continues, or
+-- the job session is dropped. It uses exactly the same movement as the auto
+-- job: glide underground to the prompt, hold it, then go back to feeding.
+
+local presencePrompt = nil
+local presenceAttempts = 0
+local presenceLastHandled = nil
+local presenceLastHandledAt = 0
+local PRESENCE_IGNORE_SECONDS = 6
+
+-- Text may not use a plain apostrophe, so compare a normalised copy:
+-- lowercase and letters/digits only ("I'm here" / "I’m here" -> "imhere").
+local function compactText(text)
+    local value = string.lower(tostring(text or ""))
+    local ok, compact = pcall(function()
+        return (string.gsub(value, "[^%w]", ""))
+    end)
+    return ok and compact or value
+end
+
+local function promptTexts(prompt)
+    local ok, objectText, actionText = pcall(function()
+        return prompt.ObjectText, prompt.ActionText
+    end)
+    if not ok then
+        return "", ""
+    end
+    return tostring(objectText or ""), tostring(actionText or "")
+end
+
+local function isPresencePrompt(inst)
+    if not inst or not inst.Parent then
+        return false
+    end
+    if inst == presenceLastHandled
+        and (os.clock() - presenceLastHandledAt) < PRESENCE_IGNORE_SECONDS then
+        return false
+    end
+
+    local okType, isPrompt = pcall(function()
+        return inst:IsA("ProximityPrompt")
+    end)
+    if not okType or not isPrompt then
+        return false
+    end
+    if inst.Enabled == false then
+        return false
+    end
+
+    -- ProximityPrompt has no .Title member. The card shows ObjectText above
+    -- the key ("Presence check") and ActionText next to it ("I'm here").
+    local objectText, actionText = promptTexts(inst)
+    local objectCompact = compactText(objectText)
+    local actionCompact = compactText(actionText)
+
+    if string.find(objectCompact, "presence", 1, true) then
+        return true
+    end
+    if actionCompact == "imhere" or actionCompact == "iamhere" then
+        return true
+    end
+    if (string.find(actionCompact, "imhere", 1, true)
+            or string.find(actionCompact, "iamhere", 1, true))
+        and string.find(objectCompact, "check", 1, true) then
+        return true
+    end
+
+    local nameCompact = compactText(inst.Name)
+    if string.find(nameCompact, "presence", 1, true) then
+        return true
+    end
+    local parent = inst.Parent
+    if parent then
+        local parentCompact = compactText(parent.Name)
+        if string.find(parentCompact, "presence", 1, true) then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function setPresencePrompt(prompt)
+    if presencePrompt == prompt then
+        return
+    end
+    presencePrompt = prompt
+    presenceAttempts = 0
+    if prompt then
+        currentStatus = "Presence check detected!"
+        local objectText, actionText = promptTexts(prompt)
+        pcall(function()
+            print(string.format(
+                "[EN Presence] Prompt detected: %s | ObjectText=%q | ActionText=%q",
+                prompt:GetFullName(),
+                objectText,
+                actionText
+            ))
+        end)
+    end
+end
+
+--// Presence check: custom GUI variant --------------------------------------
+-- Some updates draw the same card as a regular ScreenGui instead of a world
+-- prompt. In that case find the visible "Presence check" screen and press its
+-- "I'm here" button (or send the E key it advertises).
+
+local presenceGuiCooldownUntil = 0
+
+local function guiIsVisible(obj)
+    local node = obj
+    while node and not node:IsA("ScreenGui") do
+        if node:IsA("GuiObject") and not node.Visible then
+            return false
+        end
+        node = node.Parent
+    end
+    return node ~= nil and node.Enabled == true
+end
+
+local function findPresenceGuiButton()
+    local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+    if not playerGui then
+        return nil
+    end
+    local ok, descendants = pcall(function()
+        return playerGui:GetDescendants()
+    end)
+    if not ok or type(descendants) ~= "table" then
+        return nil
+    end
+
+    local presenceScreens = {}
+    for _, inst in ipairs(descendants) do
+        if inst:IsA("TextLabel") and guiIsVisible(inst) then
+            local compact = compactText(inst.Text)
+            if string.find(compact, "presence", 1, true) then
+                local screen = inst:FindFirstAncestorWhichIsA("ScreenGui")
+                if screen then
+                    presenceScreens[screen] = true
+                end
+            end
+        end
+    end
+
+    for _, inst in ipairs(descendants) do
+        if inst:IsA("GuiButton") and guiIsVisible(inst) then
+            local texts = {}
+            if inst:IsA("TextButton") then
+                table.insert(texts, inst.Text)
+            end
+            for _, d in ipairs(inst:GetDescendants()) do
+                if d:IsA("TextLabel") then
+                    table.insert(texts, d.Text)
+                end
+            end
+            for _, text in ipairs(texts) do
+                local compact = compactText(text)
+                if compact == "imhere" or compact == "iamhere" then
+                    local screen = inst:FindFirstAncestorWhichIsA("ScreenGui")
+                    if screen and presenceScreens[screen] then
+                        return inst
+                    end
+                    break
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function pressGuiButton(button)
+    local fired = false
+    local connectionsKnown = type(getconnections) == "function"
+
+    local function fireSignal(signal)
+        if not signal then
+            return
+        end
+        if connectionsKnown then
+            local ok, connections = pcall(getconnections, signal)
+            if ok and type(connections) == "table" then
+                if #connections > 0 then
+                    for _, connection in ipairs(connections) do
+                        pcall(function()
+                            connection:Fire()
+                        end)
+                    end
+                    fired = true
+                end
+                return
+            end
+        end
+        if type(firesignal) == "function" then
+            local ok = pcall(firesignal, signal)
+            fired = fired or ok
+        end
+    end
+
+    pcall(function()
+        fireSignal(button.MouseButton1Click)
+        fireSignal(button.Activated)
+    end)
+
+    if fired then
+        return true
+    end
+
+    -- No clickable connection was found; the card advertises E, so send it.
+    local okKey = pcall(function()
+        local virtualInput = game:GetService("VirtualInputManager")
+        virtualInput:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+        task.wait(0.12)
+        virtualInput:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+    end)
+
+    return okKey
+end
+
+local function handlePresenceGui()
+    if destroyed or not State.autoFeed then
+        return false
+    end
+    if os.clock() < presenceGuiCooldownUntil then
+        return false
+    end
+
+    local button = findPresenceGuiButton()
+    if not button then
+        return false
+    end
+
+    presenceGuiCooldownUntil = os.clock() + 3.0
+    currentStatus = "Presence Check (GUI): pressing I'm here..."
+    pcall(function()
+        print("[EN Presence] Pressing GUI button:", button:GetFullName())
+    end)
+    pressGuiButton(button)
+    coreNotify("Eagle Nation Hub", "Presence check (GUI) answered.", 4)
+    currentStatus = "Presence check passed - resuming Auto..."
+    task.wait(0.3)
+    return true
+end
+
+-- Full Workspace sweep. Chunked so a big map cannot hitch a frame.
+local function sweepForPresencePrompt()
+    if destroyed or not State.autoFeed or presencePrompt then
+        return
+    end
+
+    -- Cheap named lookups first, in case the check is parked in its own folder.
+    for _, name in ipairs({ "PresenceCheck", "PresenceChecks", "Presence", "AntiAFKCheck" }) do
+        local inst = workspace:FindFirstChild(name, true)
+        local prompt = findProximityPrompt(inst)
+        if prompt and isPresencePrompt(prompt) then
+            setPresencePrompt(prompt)
+            return
+        end
+    end
+
+    local ok, descendants = pcall(function()
+        return workspace:GetDescendants()
+    end)
+    if not ok or type(descendants) ~= "table" then
+        return
+    end
+
+    for index, inst in ipairs(descendants) do
+        if destroyed or not State.autoFeed or presencePrompt then
+            return
+        end
+        if inst:IsA("ProximityPrompt") and isPresencePrompt(inst) then
+            setPresencePrompt(inst)
+            return
+        end
+        if index % 1500 == 0 then
+            task.wait()
+        end
+    end
+end
+
+-- React to a prompt that is created after the script started, without waiting
+-- for the next sweep.
+STATE.connect(workspace.DescendantAdded, function(inst)
+    if destroyed or not State.autoFeed then
+        return
+    end
+    if not inst:IsA("ProximityPrompt") then
+        return
+    end
+    task.defer(function()
+        task.wait(0.1)
+        if destroyed or not State.autoFeed or not inst.Parent or presencePrompt then
+            return
+        end
+        local okMatch, matched = pcall(isPresencePrompt, inst)
+        if okMatch and matched then
+            setPresencePrompt(inst)
+            return
+        end
+        -- Some games fill in the prompt text a frame or two later.
+        task.wait(0.5)
+        if destroyed or not State.autoFeed or not inst.Parent or presencePrompt then
+            return
+        end
+        local okLate, matchedLate = pcall(isPresencePrompt, inst)
+        if okLate and matchedLate then
+            setPresencePrompt(inst)
+        end
+    end)
+end)
+
+-- Go answer the check with the same underground hold the job prompts use.
+local function handlePresenceCheck()
+    local prompt = presencePrompt
+    if not prompt or not prompt.Parent or not isPresencePrompt(prompt) then
+        setPresencePrompt(nil)
+        return false
+    end
+    if not getPromptPos(prompt) then
+        setPresencePrompt(nil)
+        return false
+    end
+
+    local _, root = getCharParts()
+    if not root then
+        currentStatus = "Presence check: waiting for character..."
+        return false
+    end
+
+    presenceAttempts += 1
+    currentStatus = "Presence Check: I'm here (Underground)"
+
+    local ok, triggered = pcall(holdPromptUnderground, prompt, function()
+        return State.autoFeed and not destroyed
+    end)
+
+    if ok and triggered == true then
+        presenceLastHandled = prompt
+        presenceLastHandledAt = os.clock()
+        setPresencePrompt(nil)
+        currentStatus = "Presence check passed - resuming Auto..."
+        coreNotify("Eagle Nation Hub", "Presence check answered. Resuming Auto Feed.", 5)
+        task.wait(0.4)
+        return true
+    end
+
+    if not ok then
+        currentStatus = "Presence check error: " .. tostring(triggered)
+    else
+        currentStatus = string.format("Presence check retry (%d/3)", presenceAttempts)
+    end
+
+    if presenceAttempts >= 3 or not State.autoFeed then
+        currentStatus = "Presence check skipped (not triggered)"
+        setPresencePrompt(nil)
+    end
+    return false
+end
+
+-- Watcher: only active while Auto Feed is on.
+task.spawn(function()
+    while STATE.alive() and not destroyed do
+        if State.autoFeed then
+            -- Keep the watcher alive even if one scan hits an odd instance.
+            pcall(function()
+                if presencePrompt and not presencePrompt.Parent then
+                    setPresencePrompt(nil)
+                end
+                if not presencePrompt then
+                    sweepForPresencePrompt()
+                end
+                if not presencePrompt then
+                    handlePresenceGui()
+                end
+            end)
+            task.wait(1.0)
+        else
+            if presencePrompt then
+                setPresencePrompt(nil)
+            end
+            task.wait(0.5)
+        end
+    end
+end)
+
+--// GUI discovery -----------------------------------------------------------
+
+local function getGuiRoots()
+    local roots = {}
+    local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+    if playerGui then
+        table.insert(roots, playerGui)
+    end
+    local okHui, hui = pcall(function()
+        return gethui and gethui() or nil
+    end)
+    if okHui and hui then
+        table.insert(roots, hui)
+    end
+    local okCore, coreGui = pcall(function()
+        return game:GetService("CoreGui")
+    end)
+    if okCore and coreGui then
+        table.insert(roots, coreGui)
+    end
+    return roots
+end
+
+local WINDOW_TITLE = "Eagle Nation Hub"
+
+local function findGuiByTitle(title)
+    for _, root in ipairs(getGuiRoots()) do
+        local ok, descendants = pcall(function()
+            return root:GetDescendants()
+        end)
+        if ok then
+            for _, d in ipairs(descendants) do
+                if d:IsA("ScreenGui") and d:FindFirstChild("Base") then
+                    local isOurs = false
+                    for _, t in ipairs(d:GetDescendants()) do
+                        if t:IsA("TextLabel") and t.Text == title then
+                            isOurs = true
+                            break
+                        end
+                    end
+                    if isOurs then
+                        return d
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- Remove a window left behind by an older execution (the broken build created
+-- its UI before crashing on the undefined STATE).
+local function destroyOldWindows(title)
+    for _ = 1, 5 do
+        local gui = findGuiByTitle(title)
+        if not gui then
+            return
+        end
+        pcall(function()
+            gui:Destroy()
+        end)
+    end
+end
+
+local function attachWindow(title)
+    local gui = findGuiByTitle(title)
+    if not gui then
+        return nil
+    end
+    local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+    if playerGui and gui.Parent ~= playerGui then
+        pcall(function()
+            gui.Parent = playerGui
+        end)
+    end
+    pcall(function()
+        gui.DisplayOrder = 999999
+        gui.ResetOnSpawn = false
+        gui.IgnoreGuiInset = true
+    end)
+    local base = gui:FindFirstChild("Base")
+    if base then
+        pcall(function()
+            base.Position = UDim2.fromScale(0.5, 0.5)
+        end)
+    end
+    return gui
+end
+
+destroyOldWindows(WINDOW_TITLE)
+
+-- Build MacLib UI
+local Window = MacLib:Window({
+    Title = WINDOW_TITLE,
+    Subtitle = "Horse Feeding (Underground) | Real MCP",
+    Size = UDim2.fromOffset(780, 500),
+    DragStyle = 1,
+    DisabledWindowControls = {},
+    ShowUserInfo = true,
+    -- Dummy bind. The hub owns the real keybind so it can be rebound without
+    -- MacLib also toggling the window (which cancelled the toggle before).
+    Keybind = Enum.KeyCode.F15,
+    AcrylicBlur = true,
+})
+
+-- Some executors put MacLib under CoreGui.RobloxGui, where it does not draw.
+attachWindow(WINDOW_TITLE)
+
+local TabGroup = Window:TabGroup()
+
+local Tabs = {
+    HorseJob = TabGroup:Tab({ Name = "Horse Job", Image = "rbxassetid://18821914323" }),
+    Teleport = TabGroup:Tab({ Name = "Teleport", Image = "rbxassetid://18821914323" }),
+    Settings = TabGroup:Tab({ Name = "Settings", Image = "rbxassetid://10734950309" }),
+}
+
+local cleanupAll -- defined after the UI
+
+-- Tab 1: Horse Job
+local JobLeft = Tabs.HorseJob:Section({ Side = "Left" })
+local JobRight = Tabs.HorseJob:Section({ Side = "Right" })
+
+JobLeft:Header({ Text = "Auto Feeding Horse Job" })
+local statusPara = JobLeft:Paragraph({
+    Header = "Live Status",
+    Body = "State: Idle\nDeliveries: 0\nMastery Prog: 0 | XP: 0",
+})
+
+local autoFeedToggle = JobLeft:Toggle({
+    Name = "Auto Feeding Horse Job",
+    Default = false,
+    Callback = function(value)
+        State.autoFeed = value
+        if value then
+            currentStatus = "Auto Feed: starting..."
+        else
+            farmActiveOverrideCF = nil
+            idleUndergroundPos = nil
+            setPresencePrompt(nil)
+        end
+        updateActiveMode()
+    end,
+}, "AutoFeedHorse")
+
+local function doTeleportUI(label, pointName)
+    local ok = teleportToPoint(pointName)
+    pcall(function()
+        Window:Notify({
+            Title = "Teleport",
+            Description = ok and ("Teleported to " .. label) or ("Could not teleport to " .. label),
+            Lifetime = 3,
+        })
+    end)
+end
+
+JobLeft:Button({
+    Name = "Teleport to Horse Ranch",
+    Callback = function()
+        doTeleportUI("Horse Feeding Job", "TeleportRanch")
+    end,
+})
+
+JobRight:Header({ Text = "Underground Stealth (Anti-Seen)" })
+local alwaysUndergroundToggle = JobRight:Toggle({
+    Name = "Always Stay Underground",
+    Default = true,
+    Callback = function(value)
+        State.alwaysUnderground = value
+        if value then
+            idleUndergroundPos = nil
+        end
+        updateActiveMode()
+    end,
+}, "AlwaysUnderground")
+
+JobRight:Slider({
+    Name = "Underground Depth (Studs)",
+    Default = 7.5,
+    Minimum = 4.0,
+    Maximum = 14.0,
+    DisplayMethod = "Value",
+    Precision = 1,
+    Callback = function(value)
+        State.undergroundDepth = value
+    end,
+}, "UndergroundDepth")
+
+JobRight:Slider({
+    Name = "Underground Glide Speed",
+    Default = 48,
+    Minimum = 20,
+    Maximum = 150,
+    DisplayMethod = "Value",
+    Precision = 0,
+    Callback = function(value)
+        State.glideSpeed = value
+    end,
+}, "GlideSpeed")
+
+JobRight:Slider({
+    Name = "Prompt Hold Buffer (s)",
+    Default = 0.30,
+    Minimum = 0.15,
+    Maximum = 0.80,
+    DisplayMethod = "Value",
+    Precision = 2,
+    Callback = function(value)
+        State.extraHoldPad = value
+    end,
+}, "HoldBuffer")
+
+JobRight:Button({
+    Name = "Pop Back to Surface Now",
+    Callback = function()
+        -- UpdateState fires the toggle callbacks, keeping the switches in sync.
+        if autoFeedToggle then
+            pcall(function()
+                autoFeedToggle:UpdateState(false)
+            end)
+        end
+        if alwaysUndergroundToggle then
+            pcall(function()
+                alwaysUndergroundToggle:UpdateState(false)
+            end)
+        end
+        State.autoFeed = false
+        State.alwaysUnderground = false
+        farmActiveOverrideCF = nil
+        idleUndergroundPos = nil
+        setPresencePrompt(nil)
+        restoreToSurface()
+        currentStatus = "Surface (Visible)"
+    end,
+})
+
+-- Tab 2: Teleport
+local TpLeft = Tabs.Teleport:Section({ Side = "Left" })
+local TpRight = Tabs.Teleport:Section({ Side = "Right" })
+
+TpLeft:Header({ Text = "Jobs & Landmarks" })
+local tpPoints = {
+    { "Horse Feeding Job (Ranch)", "TeleportRanch" },
+    { "Construction Job", "TeleportConstruction" },
+    { "Mining Quarry", "TeleportMining" },
+    { "Oil Rig", "TeleportOilRig" },
+}
+for _, item in ipairs(tpPoints) do
+    local label, pointName = item[1], item[2]
+    TpLeft:Button({
+        Name = label,
+        Callback = function()
+            doTeleportUI(label, pointName)
+        end,
+    })
+end
+
+TpRight:Header({ Text = "Shops & Tracks" })
+local tpPoints2 = {
+    { "Dealership", "TeleportDealership" },
+    { "Customization Shop", "TeleportCustom" },
+    { "Race Track", "TeleportTrack" },
+    { "Beach Gas Station", "TeleportBeach" },
+}
+for _, item in ipairs(tpPoints2) do
+    local label, pointName = item[1], item[2]
+    TpRight:Button({
+        Name = label,
+        Callback = function()
+            doTeleportUI(label, pointName)
+        end,
+    })
+end
+
+-- Tab 3: Settings
+local SetLeft = Tabs.Settings:Section({ Side = "Left" })
+local SetRight = Tabs.Settings:Section({ Side = "Right" })
+
+SetLeft:Header({ Text = "UI & Anti-AFK" })
+
+local UI_KEY_CODES = {
+    LeftControl = Enum.KeyCode.LeftControl,
+    RightControl = Enum.KeyCode.RightControl,
+    Insert = Enum.KeyCode.Insert,
+    RightShift = Enum.KeyCode.RightShift,
+    F4 = Enum.KeyCode.F4,
+    F8 = Enum.KeyCode.F8,
+}
+
+local keyDropdown = SetLeft:Dropdown({
+    Name = "UI Toggle Keybind",
+    Search = false,
+    Multi = false,
+    Required = true,
+    Options = { "LeftControl", "RightControl", "Insert", "RightShift", "F4", "F8" },
+    Default = 4,
+    Callback = function(option)
+        if type(option) == "table" then
+            option = option[1]
+        end
+        State.uiToggleKey = UI_KEY_CODES[option] or Enum.KeyCode.RightShift
+    end,
+}, "UiToggleKey")
+
+-- Refreshes the dropdown label and syncs State.uiToggleKey on first load.
+pcall(function()
+    keyDropdown:UpdateSelection("RightShift")
+end)
+State.uiToggleKey = Enum.KeyCode.RightShift
+
+SetLeft:Toggle({
+    Name = "Anti-AFK",
+    Default = true,
+    Callback = function(value)
+        State.antiAfk = value
+    end,
+}, "AntiAfk")
+
+SetLeft:Slider({
+    Name = "Underground Free-Move Speed",
+    Default = 28,
+    Minimum = 12,
+    Maximum = 65,
+    DisplayMethod = "Value",
+    Precision = 0,
+    Callback = function(value)
+        State.undergroundWalkSpeed = value
+    end,
+}, "UndergroundWalkSpeed")
+
+local cleaned = false
+cleanupAll = function()
+    if cleaned then
+        return
+    end
+    cleaned = true
+
+    State.autoFeed = false
+    State.alwaysUnderground = false
+    farmActiveOverrideCF = nil
+    idleUndergroundPos = nil
+    setPresencePrompt(nil)
+
+    pcall(restoreToSurface)
+    pcall(function()
+        STATE.flush()
+    end)
+    pcall(function()
+        Window:Unload()
+    end)
+
+    if getgenv and getgenv().EN_HorseFeed_Unload == cleanupAll then
+        getgenv().EN_HorseFeed_Unload = nil
+    end
+end
+
+SetRight:Header({ Text = "Script Control" })
+SetRight:Button({
+    Name = "Unload Script",
+    Callback = function()
+        cleanupAll()
+    end,
+})
+
+-- Clicking MacLib's own X/exit unloads the GUI. Make sure the loops and the
+-- character state are cleaned up too.
+Window.onUnloaded(function()
+    if not cleaned then
+        cleanupAll()
+    end
+end)
+
+if getgenv then
+    getgenv().EN_HorseFeed_Unload = cleanupAll
+end
+
+-- UI toggle. MacLib's own keybind is F15 (dummy), so this is the only handler
+-- for RightShift and rebinding it from the dropdown works cleanly.
+STATE.connect(UserInputService.InputBegan, function(input)
+    if destroyed or input.KeyCode ~= State.uiToggleKey then
+        return
+    end
+    if UserInputService:GetFocusedTextBox() then
+        return
+    end
+    local isOpen = Window:GetState()
+    if isOpen == nil then
+        isOpen = true
+    end
+    pcall(function()
+        Window:SetState(not isOpen)
+    end)
+end)
+
+-- Anti-AFK
+STATE.connect(LocalPlayer.Idled, function()
+    if destroyed or not State.antiAfk then
+        return
+    end
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end)
+
+-- Underground Heartbeat lock. Keeps the character flat underground whenever
+-- stealth is on, and provides free WASD movement while idle underground.
+local lastHeartbeat = os.clock()
+STATE.connect(RunService.Heartbeat, function()
+    if destroyed then
+        return
+    end
+    if os.clock() < teleportLockUntil then
+        return
+    end
+
+    local now = os.clock()
+    local dt = math.clamp(now - lastHeartbeat, 0.005, 0.08)
+    lastHeartbeat = now
+
+    if not (State.alwaysUnderground or State.autoFeed) then
+        idleUndergroundPos = nil
+        return
+    end
+
+    local char, root, hum = getCharParts()
+    if not char or not root or not hum then
+        idleUndergroundPos = nil
+        return
+    end
+
+    hum.PlatformStand = true
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("BasePart") then
+            d.CanCollide = false
+        end
+    end
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+
+    if farmActiveOverrideCF then
+        idleUndergroundPos = farmActiveOverrideCF.Position
+        root.CFrame = farmActiveOverrideCF
+        return
+    end
+
+    if not idleUndergroundPos or (idleUndergroundPos - root.Position).Magnitude > 40 then
+        local gy = getGroundYFromAbove(root.Position, State.undergroundDepth + 2)
+        idleUndergroundPos = Vector3.new(root.Position.X, gy - State.undergroundDepth, root.Position.Z)
+    end
+
+    local cam = workspace.CurrentCamera
+    local move = Vector3.zero
+    if cam and not UserInputService:GetFocusedTextBox() then
+        local fwd = Vector3.new(cam.CFrame.LookVector.X, 0, cam.CFrame.LookVector.Z)
+        local right = Vector3.new(cam.CFrame.RightVector.X, 0, cam.CFrame.RightVector.Z)
+        if fwd.Magnitude > 0.01 then
+            fwd = fwd.Unit
+        end
+        if right.Magnitude > 0.01 then
+            right = right.Unit
+        end
+        if UserInputService:IsKeyDown(Enum.KeyCode.W) then
+            move += fwd
+        end
+        if UserInputService:IsKeyDown(Enum.KeyCode.S) then
+            move -= fwd
+        end
+        if UserInputService:IsKeyDown(Enum.KeyCode.D) then
+            move += right
+        end
+        if UserInputService:IsKeyDown(Enum.KeyCode.A) then
+            move -= right
+        end
+    end
+
+    if move.Magnitude > 0.01 then
+        local nextXZ = idleUndergroundPos + move.Unit * (State.undergroundWalkSpeed * dt)
+        -- Probe from the current floor estimate. If the ray misses (a gap or
+        -- the edge of the map) the fallback keeps the current depth instead of
+        -- sinking one full depth per frame.
+        local floorProbe = Vector3.new(nextXZ.X, idleUndergroundPos.Y + State.undergroundDepth, nextXZ.Z)
+        local gy = getGroundY(floorProbe, idleUndergroundPos.Y + State.undergroundDepth + 20.0)
+        idleUndergroundPos = Vector3.new(nextXZ.X, gy - State.undergroundDepth, nextXZ.Z)
+    end
+
+    root.CFrame = CFrame.new(idleUndergroundPos) * CFrame.Angles(math.rad(90), 0, 0)
+end)
+
+-- Live status updater
+task.spawn(function()
+    while STATE.alive() and not destroyed do
+        local progress = LocalPlayer:GetAttribute("EN_MasteryProg_RancherJob") or 0
+        local needed = LocalPlayer:GetAttribute("EN_MasteryNeed_RancherJob") or 0
+        local level = LocalPlayer:GetAttribute("EN_Mastery_RancherJob") or 1
+        local xp = LocalPlayer:GetAttribute("XP") or 0
+        pcall(function()
+            statusPara:UpdateBody(string.format(
+                "State: %s\nDeliveries (Session): %d\nRancher Lv.%s (%s / %s) | XP: %s",
+                currentStatus,
+                sessionDeliveries,
+                tostring(level),
+                tostring(progress),
+                tostring(needed),
+                tostring(xp)
+            ))
+        end)
+        task.wait(0.4)
+    end
+end)
+
+-- Auto Feeding Horse Job loop
+task.spawn(function()
+    local deliveryName = LocalPlayer.Name .. "_Delivery"
+    local function isFarmActive()
+        -- A pending Presence check interrupts the current job step: it has to
+        -- be answered first, then this goes back to true.
+        return State.autoFeed and not destroyed and presencePrompt == nil
+    end
+
+    local nextStreamRequest = 0
+
+    while STATE.alive() and not destroyed do
+        -- A Presence check always wins: answer it first, then carry on with the
+        -- normal feed cycle. Movement/hold is the same as the hay/feed prompts.
+        local presenceBusy = false
+        if State.autoFeed and presencePrompt then
+            presenceBusy = true
+            handlePresenceCheck()
+        end
+
+        if State.autoFeed and not presenceBusy then
+            local _, root = getCharParts()
+            if root then
+                if (root.Position - RANCH_POS).Magnitude > 350 then
+                    currentStatus = "Teleporting to Ranch..."
+                    local teleportOk, teleportErr = pcall(teleportToPoint, "TeleportRanch")
+                    if not teleportOk then
+                        currentStatus = "Teleport error: " .. tostring(teleportErr)
+                    end
+                    task.wait(1.0)
+                else
+                    if os.clock() >= nextStreamRequest then
+                        nextStreamRequest = os.clock() + 2.0
+                        pcall(function()
+                            LocalPlayer:RequestStreamAroundAsync(RANCH_POS, 3)
+                        end)
+                    end
+
+                    local delivery = findDelivery(deliveryName)
+
+                    if not delivery then
+                        -- Step 1: grab Wheat from GatherPackageHay underground.
+                        local hay = findHaySite()
+                        local hayPrompt = hay and findProximityPrompt(hay)
+                        if hayPrompt and hayPrompt.Enabled then
+                            currentStatus = "Grabbing Wheat (Underground)"
+                            local holdOk, holdErr = pcall(holdPromptUnderground, hayPrompt, isFarmActive)
+                            if not holdOk then
+                                currentStatus = "Hay prompt error: " .. tostring(holdErr)
+                            end
+
+                            -- Wait briefly for ActiveDeliveries.<name>_Delivery.
+                            local waitStart = os.clock()
+                            while STATE.alive() and isFarmActive() and os.clock() - waitStart < 3.0 do
+                                delivery = findDelivery(deliveryName)
+                                if delivery then
+                                    break
+                                end
+                                task.wait(0.1)
+                            end
+                        else
+                            currentStatus = "Waiting for Hay Prompt..."
+                            task.wait(0.4)
+                        end
+                    end
+
+                    -- Step 2: feed the horse underground.
+                    if delivery and delivery.Parent and isFarmActive() then
+                        local deliveryPrompt = findProximityPrompt(delivery)
+                        if deliveryPrompt then
+                            currentStatus = "Feeding Horse (Underground)"
+                            pcall(waitForWheat, 2.0)
+                            local holdOk, holdResult = pcall(holdPromptUnderground, deliveryPrompt, isFarmActive)
+                            if not holdOk then
+                                currentStatus = "Feed prompt error: " .. tostring(holdResult)
+                            end
+                            local ok = holdOk and holdResult == true
+                            local stillThere = findDelivery(deliveryName)
+                            if ok or not stillThere then
+                                sessionDeliveries += 1
+                                currentStatus = "Horse Fed! Next cycle..."
+                                task.wait(0.35)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        task.wait(0.2)
+    end
+end)
+
+pcall(function()
+    Tabs.HorseJob:Select()
+end)
+
+pcall(function()
+    Window:Notify({
+        Title = WINDOW_TITLE,
+        Description = "Auto Horse Feed (Underground) ready. RightShift toggles the UI.",
+        Lifetime = 5,
+    })
+end)
+
+print("EAGLE_NATION_HORSE_HUB_LOADED")
